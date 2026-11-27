@@ -657,7 +657,8 @@ static void fingerprint_dir(const char *dir, int depth, uint64_t *h)
 		char *name = wide_to_utf8(fd.cFileName);
 		if (!name)
 			continue;
-		if (!is_d && !ends_with_ci(name, ".ttf") && !ends_with_ci(name, ".otf") && !ends_with_ci(name, ".ttc")) {
+		if (!is_d && !ends_with_ci(name, ".ttf") && !ends_with_ci(name, ".otf") &&
+		    !ends_with_ci(name, ".ttc")) {
 			free(name);
 			continue;
 		}
@@ -1166,11 +1167,25 @@ static const char *const generic_system[] = {
 	"segoe ui", "sf pro text", ".sf ns", "helvetica neue", "cantarell", "ubuntu", "noto sans", "dejavu sans", NULL};
 
 // Respaldo multi-escritura cuando un glifo falta en la fuente principal (símbolos, CJK, árabe...)
-static const char *const fallback_scripts[] = {
-	"segoe ui symbol",  "dejavu sans",       "noto sans",          "noto sans symbols",  "noto sans symbols 2",
-	"yu gothic",        "meiryo",            "microsoft yahei",    "malgun gothic",      "hiragino sans",
-	"pingfang sc",      "noto sans cjk jp",  "noto sans cjk sc",   "wenquanyi zen hei",  "noto sans arabic",
-	"arial unicode ms", "apple symbols",     "freesans",           NULL};
+static const char *const fallback_scripts[] = {"segoe ui symbol",
+					       "dejavu sans",
+					       "noto sans",
+					       "noto sans symbols",
+					       "noto sans symbols 2",
+					       "yu gothic",
+					       "meiryo",
+					       "microsoft yahei",
+					       "malgun gothic",
+					       "hiragino sans",
+					       "pingfang sc",
+					       "noto sans cjk jp",
+					       "noto sans cjk sc",
+					       "wenquanyi zen hei",
+					       "noto sans arabic",
+					       "arial unicode ms",
+					       "apple symbols",
+					       "freesans",
+					       NULL};
 
 static bool find_first(const char *const *list, int weight, bool italic, struct font_match *out)
 {
@@ -1227,7 +1242,8 @@ size_t fonts_resolve_chain(const char *css_list, int weight, bool italic, struct
 			}
 			struct font_match m;
 			const char *const *generic = generic_list(name);
-			if (generic ? find_first(generic, weight, italic, &m) : fonts_find_styled(name, weight, italic, &m))
+			if (generic ? find_first(generic, weight, italic, &m)
+				    : fonts_find_styled(name, weight, italic, &m))
 				count = append_unique(out, count, max_out, &m);
 			free(name);
 		}

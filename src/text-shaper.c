@@ -370,8 +370,7 @@ static bool ensure_run_font(struct run_font *rf, float font_size, int req_weight
 static bool is_combining_or_format(hb_unicode_funcs_t *uf, uint32_t cp)
 {
 	hb_unicode_general_category_t cat = hb_unicode_general_category(uf, cp);
-	return cat == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK ||
-	       cat == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
+	return cat == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK || cat == HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK ||
 	       cat == HB_UNICODE_GENERAL_CATEGORY_ENCLOSING_MARK || cat == HB_UNICODE_GENERAL_CATEGORY_FORMAT;
 }
 

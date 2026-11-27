@@ -73,11 +73,25 @@ xvfb-run -a ./obs_harness "$PWD/build_x86_64/svg-vector.so" "$PWD/data" /tmp [sv
 - Exponer los contornos vectoriales (`proc_handler` `get_vector_contours`) para Light Trace.
 - Lottie: mismo motor, otro cargador (`src/loaders/lottie`).
 
+## Transparencia y uso de IA
+
+Siguiendo las [directrices de recursos de OBS](https://obsproject.com/forum/resources/) y la [política de IA de OBS Studio](https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.md#aimachine-learning-policy):
+
+- **Asistencia de IA:** Este plugin se desarrolló con apoyo de asistentes de programación de IA para la implementación en C, los parches sobre el cargador SVG de ThorVG, la integración de HarfBuzz, las pruebas, el CI multiplataforma y la documentación, bajo dirección, revisión y pruebas del autor.
+- **Verificación y pruebas:** El código se compila y valida en cada push en Windows, macOS (Universal) y Ubuntu 26.04, incluye pruebas unitarias de rasterizado y tipografía (`tests/test_render.c`) que corren en los tres sistemas, un arnés de integración contra `libobs` real (`tests/obs_harness.c`) y pruebas en vivo en OBS Studio 33.
+
 ---
 
 ## English
 
-An OBS Studio source for SVG files or pasted SVG XML, rendered with [ThorVG](https://github.com/thorvg/thorvg) at the exact size it is shown instead of a texture pyramid, with a 1×/2×/4× quality option for sources you enlarge in the scene. ThorVG (`deps/thorvg`, v1.1.0) and HarfBuzz (`deps/harfbuzz`, 15.2.0) are git submodules built directly from CMake. Clone with `--recursive`. Rasterization runs on a per-source worker queue, never on the video thread; size changes apply instantly (stretching the previous texture until the sharp one is ready). `<text>` and `<tspan>` are shaped with HarfBuzz (`hb-ot`) directly into vector curves (`tvg::Shape`), supporting bold/italic weights (`OS/2`), variable fonts (`wght`/`ital`/`slnt`), OpenType CFF/CFF2/CID-keyed fonts, kerning/ligatures, per-glyph fallback, text stroke, CSS `#id`/`.class` selectors, and XML entity decoding.
+An OBS Studio source for SVG files or pasted SVG XML, rendered with [ThorVG](https://github.com/thorvg/thorvg) at the exact size it is shown instead of a texture pyramid, with a 1×/2×/4× quality option for sources you enlarge in the scene. ThorVG (`deps/thorvg`, v1.1.0) and HarfBuzz (`deps/harfbuzz`, 15.2.0) are git submodules built directly from CMake. Clone with `--recursive`. Rasterization runs on a per-source worker queue, never on the video thread; size changes apply instantly (stretching the previous texture until the sharp one is ready), and `.svg` files reload automatically when saved on disk. `<text>` and `<tspan>` are shaped with HarfBuzz (`hb-ot`) directly into vector curves (`tvg::Shape`), supporting bold/italic weights (`OS/2`), variable fonts (`wght`/`ital`/`slnt`), OpenType CFF/CFF2/CID-keyed fonts, kerning/ligatures, per-glyph fallback, text stroke, CSS `#id`/`.class` selectors, and XML entity decoding, backed by a fingerprint-validated disk cache for fast startup.
+
+### Development Transparency & AI Disclosure
+
+In compliance with the [OBS Project Resource Guidelines](https://obsproject.com/forum/resources/) and the [OBS AI/Machine Learning Policy](https://github.com/obsproject/obs-studio/blob/master/CONTRIBUTING.md#aimachine-learning-policy):
+
+- **AI Assistance:** This plugin was developed with the assistance of AI coding tools for C implementation, the ThorVG SVG loader patch, HarfBuzz integration, test suites, cross-platform CI configuration, and documentation, under the author's direction, review, and testing.
+- **Verification & Testing:** Every push is built and verified on Windows, macOS (Universal), and Ubuntu 26.04, with standalone rendering and typography unit tests (`tests/test_render.c`) across all three platforms, a headless `libobs` integration harness (`tests/obs_harness.c`), and live testing in OBS Studio 33.
 
 ## License
 

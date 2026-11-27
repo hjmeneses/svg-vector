@@ -26,10 +26,7 @@ target_include_directories(harfbuzz SYSTEM PUBLIC "${HARFBUZZ_DIR}/src")
 
 target_compile_definitions(
   harfbuzz
-  PRIVATE
-    HAVE_OT=1
-    HB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR
-    $<$<PLATFORM_ID:Windows>:NOMINMAX>
+  PRIVATE HAVE_OT=1 HB_NO_PRAGMA_GCC_DIAGNOSTIC_ERROR $<$<PLATFORM_ID:Windows>:NOMINMAX>
 )
 
 target_compile_features(harfbuzz PRIVATE cxx_std_17)
@@ -48,9 +45,7 @@ set_target_properties(
 
 target_compile_options(
   harfbuzz
-  PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/W0;/bigobj>
-    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-w;-fno-exceptions;-fno-rtti>
+  PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W0;/bigobj> $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-w;-fno-exceptions;-fno-rtti>
 )
 
 if(NOT WIN32)

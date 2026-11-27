@@ -271,9 +271,10 @@ static void test_text(void)
 	CHECK(ink_stroke > 200, "texto con stroke y fill=none: %zu píxeles", ink_stroke);
 
 	// Fallback por glifo: mezcla de latín + estrella Unicode (U+2605)
-	size_t ink_base = render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
-				     "<text x='4' y='44' font-size='36' fill='#000' font-family='sans-serif'>Hi</text></svg>",
-				     NULL, NULL);
+	size_t ink_base =
+		render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
+			   "<text x='4' y='44' font-size='36' fill='#000' font-family='sans-serif'>Hi</text></svg>",
+			   NULL, NULL);
 	size_t ink_sym = render_ink(
 		"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
 		"<text x='4' y='44' font-size='36' fill='#000' font-family='sans-serif'>Hi \xE2\x98\x85</text></svg>",
@@ -284,8 +285,8 @@ static void test_text(void)
 // Colecciones .ttc: solo si el sistema tiene alguna conocida
 static void test_ttc(void)
 {
-	static const char *const candidates[] = {"wenquanyi zen hei", "helvetica", "cambria", "noto sans cjk jp",
-						 "noto serif cjk jp", NULL};
+	static const char *const candidates[] = {"wenquanyi zen hei", "helvetica",         "cambria",
+						 "noto sans cjk jp",  "noto serif cjk jp", NULL};
 	for (const char *const *c = candidates; *c; c++) {
 		struct font_match m;
 		if (!fonts_find(*c, &m) || !strstr(m.path, ".ttc"))
