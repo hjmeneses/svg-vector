@@ -53,8 +53,8 @@ static uint32_t to_side(float v)
 }
 
 // Tamaño final (en píxeles, ya con scale) a partir del tamaño propio del SVG
-static void output_size(enum svgv_fit fit, float nw, float nh, uint32_t width, uint32_t height, float scale, float *ow,
-			float *oh)
+static void output_size_f(enum svgv_fit fit, float nw, float nh, uint32_t width, uint32_t height, float scale,
+			  float *ow, float *oh)
 {
 	switch (fit) {
 	case SVGV_FIT_WIDTH:
@@ -85,6 +85,15 @@ static void output_size(enum svgv_fit fit, float nw, float nh, uint32_t width, u
 		*ow /= over;
 		*oh /= over;
 	}
+}
+
+void svgv_output_size(enum svgv_fit fit, float native_w, float native_h, uint32_t width, uint32_t height, float scale,
+		      uint32_t *out_w, uint32_t *out_h)
+{
+	float fw, fh;
+	output_size_f(fit, native_w, native_h, width, height, scale, &fw, &fh);
+	*out_w = to_side(fw);
+	*out_h = to_side(fh);
 }
 
 enum svgv_status svgv_render(const char *source, bool is_file, enum svgv_fit fit, uint32_t width, uint32_t height,
@@ -122,9 +131,8 @@ enum svgv_status svgv_render(const char *source, bool is_file, enum svgv_fit fit
 		return SVGV_ERR_EMPTY;
 	}
 
-	float fw, fh;
-	output_size(fit, nw, nh, width, height, scale, &fw, &fh);
-	const uint32_t w = to_side(fw), h = to_side(fh);
+	uint32_t w, h;
+	svgv_output_size(fit, nw, nh, width, height, scale, &w, &h);
 
 	uint32_t *pixels = calloc((size_t)w * h, sizeof(uint32_t));
 	if (!pixels) {

@@ -115,6 +115,26 @@ static void test_fit_modes(void)
 	svgv_image_free(&img);
 }
 
+static void test_output_size(void)
+{
+	// Debe coincidir con lo que rasteriza svgv_render, sin cargar nada
+	uint32_t w, h;
+	svgv_output_size(SVGV_FIT_WIDTH, 100.0f, 50.0f, 400, 0, 1.0f, &w, &h);
+	CHECK(w == 400 && h == 200, "output_size por ancho: %ux%u", w, h);
+	svgv_output_size(SVGV_FIT_HEIGHT, 100.0f, 50.0f, 0, 30, 2.0f, &w, &h);
+	CHECK(w == 120 && h == 60, "output_size por alto ×2: %ux%u", w, h);
+	svgv_output_size(SVGV_FIT_NATIVE, 100.0f, 50.0f, 0, 0, 1.0f, &w, &h);
+	CHECK(w == 100 && h == 50, "output_size nativo: %ux%u", w, h);
+	svgv_output_size(SVGV_FIT_STRETCH, 100.0f, 50.0f, 7, 9, 1.0f, &w, &h);
+	CHECK(w == 7 && h == 9, "output_size estirar: %ux%u", w, h);
+
+	struct svgv_image img;
+	CHECK(svgv_render(ring_svg, false, SVGV_FIT_WIDTH, 333, 0, 1.0f, &img) == SVGV_OK, "333");
+	svgv_output_size(SVGV_FIT_WIDTH, img.native_width, img.native_height, 333, 0, 1.0f, &w, &h);
+	CHECK(w == img.width && h == img.height, "output_size vs render: %ux%u vs %ux%u", w, h, img.width, img.height);
+	svgv_image_free(&img);
+}
+
 static void test_premultiplied(void)
 {
 	struct svgv_image img;
@@ -179,6 +199,7 @@ int main(int argc, char **argv)
 
 	test_native();
 	test_fit_modes();
+	test_output_size();
 	test_premultiplied();
 	test_errors();
 	test_file(out_dir);

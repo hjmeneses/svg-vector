@@ -72,6 +72,13 @@ enum svgv_status svgv_render(const char *source, bool is_file, enum svgv_fit fit
 
 void svgv_image_free(struct svgv_image *img);
 
+/*
+ * Tamaño en píxeles que svgv_render daría para un SVG de tamaño propio native_w × native_h,
+ * sin rasterizar. Sirve para saber el tamaño visible antes de que termine el rasterizado.
+ */
+void svgv_output_size(enum svgv_fit fit, float native_w, float native_h, uint32_t width, uint32_t height, float scale,
+		      uint32_t *out_w, uint32_t *out_h);
+
 const char *svgv_status_text(enum svgv_status status);
 
 #ifdef __cplusplus

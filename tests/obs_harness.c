@@ -36,6 +36,18 @@ static void update_and_wait(obs_source_t *src, obs_data_t *s)
 	os_sleep_ms(200);
 }
 
+// Espera hasta ms milisegundos a que la fuente tenga ancho w (0 = cualquiera distinto de cero)
+static bool wait_width(obs_source_t *src, uint32_t w, int ms)
+{
+	for (int t = 0; t < ms; t += 10) {
+		uint32_t cur = obs_source_get_width(src);
+		if (w ? cur == w : cur != 0)
+			return true;
+		os_sleep_ms(10);
+	}
+	return false;
+}
+
 // Dibuja la fuente en una textura de su tamaño y la devuelve en memoria (RGBA). w*h*4 bytes.
 static uint8_t *capture(obs_source_t *src, uint32_t *w, uint32_t *h)
 {
@@ -94,7 +106,7 @@ static void save_pam(const char *dir, const char *name, const uint8_t *px, uint3
 int main(int argc, char **argv)
 {
 	if (argc < 3) {
-		fprintf(stderr, "uso: %s plugin.so carpeta_data [salida]\n", argv[0]);
+		fprintf(stderr, "uso: %s plugin.so carpeta_data [salida [svg_pesado]]\n", argv[0]);
 		return 2;
 	}
 	const char *out_dir = argc > 3 ? argv[3] : NULL;
@@ -149,6 +161,8 @@ int main(int argc, char **argv)
 	CHECK(src != NULL, "no se creó la fuente");
 	if (!src)
 		goto done;
+	// El primer rasterizado ya va en el hilo de trabajo
+	CHECK(wait_width(src, 200, 2000), "primer rasterizado: ancho %u", obs_source_get_width(src));
 	CHECK(strcmp(obs_source_get_display_name("svg_vector_source"), "SVG vectorial") == 0, "nombre: %s",
 	      obs_source_get_display_name("svg_vector_source"));
 
@@ -200,6 +214,63 @@ int main(int argc, char **argv)
 
 	obs_data_release(s);
 	obs_source_release(src);
+
+	// 6. SVG pesado desde archivo: el rasterizado no debe trabar el hilo de video
+	if (argc > 4) {
+		obs_data_t *h = obs_data_create();
+		obs_data_set_int(h, "input_type", 0);
+		obs_data_set_string(h, "file", argv[4]);
+		obs_data_set_int(h, "fit", 1);
+		obs_data_set_int(h, "width", 512);
+		obs_source_t *heavy = obs_source_create("svg_vector_source", "pesado", h, NULL);
+		// Visible en la salida, para que OBS lo dibuje cada frame como en una escena real
+		obs_set_output_source(0, heavy);
+		CHECK(wait_width(heavy, 512, 10000), "pesado: no cargó");
+
+		const uint32_t lag0 = obs_get_lagged_frames(), total0 = obs_get_total_frames();
+		const uint64_t t0 = os_gettime_ns();
+
+		// a) Salto a 2160: el tamaño cambia de inmediato (textura vieja estirada)
+		obs_data_set_int(h, "width", 2160);
+		obs_source_update(heavy, h);
+		os_sleep_ms(100);
+		CHECK(obs_source_get_width(heavy) == 2160, "pesado: el ancho no cambió de inmediato (%u)",
+		      obs_source_get_width(heavy));
+
+		// b) Ráfaga como una animación de Move: un ancho distinto cada frame durante ~2 s
+		for (int i = 0; i < 60; i++) {
+			obs_data_set_int(h, "width", 600 + i * 25);
+			obs_source_update(heavy, h);
+			os_sleep_ms(33);
+		}
+		const uint32_t last = 600 + 59 * 25;
+		os_sleep_ms(100);
+		CHECK(obs_source_get_width(heavy) == last, "pesado: ancho final %u, esperaba %u",
+		      obs_source_get_width(heavy), last);
+		os_sleep_ms(3000); // que termine el último rasterizado
+
+		const uint32_t lagged = obs_get_lagged_frames() - lag0, frames = obs_get_total_frames() - total0;
+		printf("pesado: %u frames perdidos de %u en %.1f s\n", lagged, frames,
+		       (double)(os_gettime_ns() - t0) / 1e9);
+		CHECK(lagged * 20 <= frames, "pesado: %u de %u frames perdidos (más del 5 %%)", lagged, frames);
+
+		// c) Al final se ve nítido y correcto: el centro del lienzo tiene tinta
+		uint32_t w, hh;
+		uint8_t *px = capture(heavy, &w, &hh);
+		CHECK(px && w == last, "pesado: captura %ux%u", w, hh);
+		if (px) {
+			size_t ink = 0;
+			for (size_t i = 0; i < (size_t)w * hh; i++)
+				ink += px[i * 4 + 3] > 0;
+			CHECK(ink > (size_t)w * hh / 2, "pesado: casi vacío (%zu de %zu)", ink, (size_t)w * hh);
+			save_pam(out_dir, "obs-heavy", px, w, hh);
+			bfree(px);
+		}
+
+		obs_set_output_source(0, NULL);
+		obs_source_release(heavy);
+		obs_data_release(h);
+	}
 
 done:
 	obs_shutdown();

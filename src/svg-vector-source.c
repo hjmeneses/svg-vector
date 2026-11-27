@@ -20,12 +20,20 @@ with this program. If not, see <https://www.gnu.org/licenses/>
  * Fuente "SVG vectorial": rasteriza el SVG con ThorVG al tamaño exacto en que se muestra
  * (por la calidad elegida) en lugar de guardar una pirámide de texturas.
  *
- * Andamiaje: el rasterizado corre en update(), en el hilo que la llama. Siguiente paso:
- * pasarlo a un hilo de trabajo para no congelar la interfaz con SVG enormes.
+ * Hilos:
+ * - update() corre en el hilo de video (OBS lo difiere al siguiente tick). Solo arma un
+ *   trabajo, lo numera y lo encola: no rasteriza ni lee el disco.
+ * - El rasterizado corre en una cola de tareas propia de la fuente (un hilo). Si llegan
+ *   varios pedidos seguidos (animar el ancho con Move), los viejos se saltan sin trabajar.
+ * - video_tick toma el último resultado listo y lo sube a la GPU.
+ * - Mientras tanto se sigue mostrando la textura anterior, estirada al tamaño nuevo:
+ *   la fuente cambia de tamaño al instante y gana nitidez cuando termina el rasterizado.
  */
 
 #include <obs-module.h>
 #include <util/platform.h>
+#include <util/task.h>
+#include <util/threading.h>
 #include <plugin-support.h>
 
 #include "svg-raster.h"
@@ -44,10 +52,37 @@ enum input_type {
 	INPUT_TEXT = 1,
 };
 
+struct svg_vector;
+
+// Un pedido de rasterizado: copia de todo lo que necesita, porque corre en otro hilo
+struct svg_job {
+	struct svg_vector *s;
+	long generation;
+	bool is_file;
+	char *source;
+	enum svgv_fit fit;
+	uint32_t width, height;
+	float quality;
+};
+
+// Un rasterizado terminado, esperando a que video_tick lo suba
+struct svg_result {
+	long generation;
+	enum svgv_status status;
+	struct svgv_image img;
+};
+
 struct svg_vector {
 	obs_source_t *source;
+	os_task_queue_t *queue;
 
-	// Lo que se rasterizó la última vez, para no repetir si nada cambió
+	// Número del último pedido. Un trabajo con otro número ya no sirve y se salta.
+	volatile long requested;
+
+	pthread_mutex_t ready_mutex;
+	struct svg_result *ready; // protegido por ready_mutex
+
+	// Configuración aplicada (hilo de video)
 	int input;
 	char *file;
 	char *text;
@@ -56,15 +91,34 @@ struct svg_vector {
 	double quality;
 	bool loaded_once;
 
+	// Tamaño propio del SVG actual, conocido tras el primer rasterizado de esa entrada
+	long source_generation; // pedido en que cambió la entrada (archivo, texto o tipo)
+	float native_w, native_h;
+
+	// Lo que se dibuja (hilo de video)
 	gs_texture_t *texture;
-	uint32_t cx, cy; // tamaño con que se muestra (la textura puede ser mayor por la calidad)
-	enum svgv_status last_status;
+	uint32_t cx, cy;           // tamaño visible; la textura puede ser mayor (calidad) o vieja
+	volatile long last_status; // enum svgv_status; lo lee la interfaz en get_properties
 };
 
 static const char *svgv_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
 	return obs_module_text("SvgVector");
+}
+
+static void result_free(struct svg_result *res)
+{
+	if (!res)
+		return;
+	svgv_image_free(&res->img);
+	bfree(res);
+}
+
+static void job_free(struct svg_job *job)
+{
+	bfree(job->source);
+	bfree(job);
 }
 
 static void clear_texture(struct svg_vector *s)
@@ -77,54 +131,109 @@ static void clear_texture(struct svg_vector *s)
 	s->texture = NULL;
 }
 
-static void rasterize(struct svg_vector *s)
+/* ------------------------------------------------------------------------- */
+/* Hilo de trabajo                                                           */
+
+static void raster_task(void *param)
 {
-	const bool is_file = s->input == INPUT_FILE;
-	const char *src = is_file ? s->file : s->text;
+	struct svg_job *job = param;
+	struct svg_vector *s = job->s;
 
-	if (!src || !*src) {
-		clear_texture(s);
-		s->cx = s->cy = 0;
-		s->last_status = SVGV_ERR_ARGS;
+	// Ya hay un pedido más nuevo: no vale la pena rasterizar este
+	if (job->generation != os_atomic_load_long(&s->requested)) {
+		job_free(job);
 		return;
 	}
 
-	const float q = (float)s->quality;
+	struct svg_result *res = bzalloc(sizeof(*res));
+	res->generation = job->generation;
+
 	const uint64_t t0 = os_gettime_ns();
-	struct svgv_image img;
-	enum svgv_status st = svgv_render(src, is_file, (enum svgv_fit)s->fit, s->width, s->height, q, &img);
-	s->last_status = st;
+	res->status =
+		svgv_render(job->source, job->is_file, job->fit, job->width, job->height, job->quality, &res->img);
+	const double ms = (double)(os_gettime_ns() - t0) / 1e6;
 
-	if (st != SVGV_OK) {
-		obs_log(LOG_WARNING, "'%s': %s", obs_source_get_name(s->source), svgv_status_text(st));
-		clear_texture(s);
-		s->cx = s->cy = 0;
+	if (res->status == SVGV_OK)
+		obs_log(LOG_DEBUG, "'%s': %ux%u en %.1f ms", obs_source_get_name(s->source), res->img.width,
+			res->img.height, ms);
+	else
+		obs_log(LOG_WARNING, "'%s': %s", obs_source_get_name(s->source), svgv_status_text(res->status));
+
+	// Deja el resultado; si había otro sin recoger, gana el nuevo
+	pthread_mutex_lock(&s->ready_mutex);
+	struct svg_result *old = s->ready;
+	s->ready = res;
+	pthread_mutex_unlock(&s->ready_mutex);
+
+	result_free(old);
+	job_free(job);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Hilo de video                                                             */
+
+// Tamaño visible para la configuración actual, si ya se conoce el tamaño propio del SVG
+static bool display_size(const struct svg_vector *s, uint32_t *cx, uint32_t *cy)
+{
+	if (!(s->native_w > 0.0f) || !(s->native_h > 0.0f))
+		return false;
+	svgv_output_size((enum svgv_fit)s->fit, s->native_w, s->native_h, s->width, s->height, 1.0f, cx, cy);
+	return true;
+}
+
+static void apply_result(struct svg_vector *s, struct svg_result *res)
+{
+	// Resultado de una entrada que ya cambió: mostrarlo sería un SVG que ya no va
+	if (res->generation < s->source_generation)
+		return;
+
+	const bool latest = res->generation == os_atomic_load_long(&s->requested);
+
+	if (res->status != SVGV_OK) {
+		// Un error viejo no tapa a un pedido más nuevo que todavía está en camino
+		if (latest) {
+			os_atomic_set_long(&s->last_status, res->status);
+			clear_texture(s);
+			s->cx = s->cy = 0;
+		}
 		return;
 	}
 
-	// Tamaño visible: el de la textura sin la calidad
-	s->cx = (uint32_t)(img.width / q + 0.5f);
-	s->cy = (uint32_t)(img.height / q + 0.5f);
-	if (!s->cx)
-		s->cx = 1;
-	if (!s->cy)
-		s->cy = 1;
+	os_atomic_set_long(&s->last_status, SVGV_OK);
+	s->native_w = res->img.native_width;
+	s->native_h = res->img.native_height;
 
-	const uint8_t *data = (const uint8_t *)img.pixels;
+	// Tamaño según la configuración de ahora, no la del pedido: si el ancho siguió
+	// cambiando, la textura se estira hasta que llegue la siguiente
+	display_size(s, &s->cx, &s->cy);
+
+	const uint8_t *data = (const uint8_t *)res->img.pixels;
 	obs_enter_graphics();
-	if (s->texture && gs_texture_get_width(s->texture) == img.width &&
-	    gs_texture_get_height(s->texture) == img.height) {
-		gs_texture_set_image(s->texture, data, img.width * 4, false);
+	if (s->texture && gs_texture_get_width(s->texture) == res->img.width &&
+	    gs_texture_get_height(s->texture) == res->img.height) {
+		gs_texture_set_image(s->texture, data, res->img.width * 4, false);
 	} else {
 		if (s->texture)
 			gs_texture_destroy(s->texture);
-		s->texture = gs_texture_create(img.width, img.height, GS_RGBA, 1, &data, 0);
+		s->texture = gs_texture_create(res->img.width, res->img.height, GS_RGBA, 1, &data, 0);
 	}
 	obs_leave_graphics();
+}
 
-	obs_log(LOG_DEBUG, "'%s': %ux%u en %.1f ms", obs_source_get_name(s->source), img.width, img.height,
-		(double)(os_gettime_ns() - t0) / 1e6);
-	svgv_image_free(&img);
+static void svgv_tick(void *data, float seconds)
+{
+	UNUSED_PARAMETER(seconds);
+	struct svg_vector *s = data;
+
+	pthread_mutex_lock(&s->ready_mutex);
+	struct svg_result *res = s->ready;
+	s->ready = NULL;
+	pthread_mutex_unlock(&s->ready_mutex);
+
+	if (res) {
+		apply_result(s, res);
+		result_free(res);
+	}
 }
 
 static bool str_changed(char **stored, const char *value)
@@ -144,12 +253,16 @@ static void svgv_update(void *data, obs_data_t *settings)
 	const int fit = (int)obs_data_get_int(settings, S_FIT);
 	const uint32_t width = (uint32_t)obs_data_get_int(settings, S_WIDTH);
 	const uint32_t height = (uint32_t)obs_data_get_int(settings, S_HEIGHT);
-	const double quality = obs_data_get_double(settings, S_QUALITY);
+	double quality = obs_data_get_double(settings, S_QUALITY);
+	if (!(quality > 0.0))
+		quality = 1.0;
 
-	bool changed = !s->loaded_once;
-	changed |= str_changed(&s->file, obs_data_get_string(settings, S_FILE)) && input == INPUT_FILE;
-	changed |= str_changed(&s->text, obs_data_get_string(settings, S_TEXT)) && input == INPUT_TEXT;
-	changed |= input != s->input || fit != s->fit || quality != s->quality;
+	const bool file_changed = str_changed(&s->file, obs_data_get_string(settings, S_FILE));
+	const bool text_changed = str_changed(&s->text, obs_data_get_string(settings, S_TEXT));
+	const bool source_changed = !s->loaded_once || input != s->input || (input == INPUT_FILE && file_changed) ||
+				    (input == INPUT_TEXT && text_changed);
+
+	bool changed = source_changed || fit != s->fit || quality != s->quality;
 	changed |= (fit == SVGV_FIT_WIDTH || fit == SVGV_FIT_STRETCH) && width != s->width;
 	changed |= (fit == SVGV_FIT_HEIGHT || fit == SVGV_FIT_STRETCH) && height != s->height;
 
@@ -157,11 +270,63 @@ static void svgv_update(void *data, obs_data_t *settings)
 	s->fit = fit;
 	s->width = width;
 	s->height = height;
-	s->quality = quality > 0.0 ? quality : 1.0;
+	s->quality = quality;
 	s->loaded_once = true;
 
-	if (changed)
-		rasterize(s);
+	if (!changed)
+		return;
+
+	const long generation = os_atomic_inc_long(&s->requested);
+
+	if (source_changed) {
+		s->source_generation = generation;
+		s->native_w = s->native_h = 0.0f;
+	} else {
+		// Misma entrada: el tamaño visible cambia ya y la textura actual se estira mientras tanto
+		display_size(s, &s->cx, &s->cy);
+	}
+
+	const bool is_file = input == INPUT_FILE;
+	const char *src = is_file ? s->file : s->text;
+	if (!src || !*src) {
+		// Sin entrada no hay nada que rasterizar; el número nuevo descarta lo que estuviera en camino
+		os_atomic_set_long(&s->last_status, SVGV_ERR_ARGS);
+		clear_texture(s);
+		s->cx = s->cy = 0;
+		return;
+	}
+
+	struct svg_job *job = bzalloc(sizeof(*job));
+	job->s = s;
+	job->generation = generation;
+	job->is_file = is_file;
+	job->source = bstrdup(src);
+	job->fit = (enum svgv_fit)fit;
+	job->width = width;
+	job->height = height;
+	job->quality = (float)quality;
+
+	if (!os_task_queue_queue_task(s->queue, raster_task, job))
+		job_free(job);
+}
+
+static void svgv_destroy(void *data)
+{
+	struct svg_vector *s = data;
+
+	if (s->queue) {
+		// Con un número que ningún trabajo tiene, los pendientes se saltan; la cola los
+		// corre todos antes de detenerse, así que no queda memoria colgando
+		os_atomic_set_long(&s->requested, -1);
+		os_task_queue_destroy(s->queue);
+	}
+	result_free(s->ready);
+	pthread_mutex_destroy(&s->ready_mutex);
+
+	clear_texture(s);
+	bfree(s->file);
+	bfree(s->text);
+	bfree(s);
 }
 
 static void *svgv_create(obs_data_t *settings, obs_source_t *source)
@@ -169,17 +334,21 @@ static void *svgv_create(obs_data_t *settings, obs_source_t *source)
 	struct svg_vector *s = bzalloc(sizeof(*s));
 	s->source = source;
 	s->input = -1;
+	s->last_status = SVGV_ERR_ARGS;
+
+	if (pthread_mutex_init(&s->ready_mutex, NULL) != 0) {
+		bfree(s);
+		return NULL;
+	}
+	s->queue = os_task_queue_create();
+	if (!s->queue) {
+		obs_log(LOG_ERROR, "no se pudo crear el hilo de rasterizado");
+		svgv_destroy(s);
+		return NULL;
+	}
+
 	svgv_update(s, settings);
 	return s;
-}
-
-static void svgv_destroy(void *data)
-{
-	struct svg_vector *s = data;
-	clear_texture(s);
-	bfree(s->file);
-	bfree(s->text);
-	bfree(s);
 }
 
 static void svgv_defaults(obs_data_t *settings)
@@ -204,7 +373,7 @@ static uint32_t svgv_height(void *data)
 static void svgv_render_video(void *data, gs_effect_t *effect)
 {
 	struct svg_vector *s = data;
-	if (!s->texture)
+	if (!s->texture || !s->cx || !s->cy)
 		return;
 
 	// Igual que la fuente de imagen de OBS: textura premultiplicada, dibujo en sRGB
@@ -274,7 +443,8 @@ static obs_properties_t *svgv_properties(void *data)
 	obs_property_list_add_float(p, "4×", 4.0);
 	obs_property_set_long_description(p, obs_module_text("Quality.Description"));
 
-	if (s && s->loaded_once && s->last_status != SVGV_OK && s->last_status != SVGV_ERR_ARGS)
+	const long status = s ? os_atomic_load_long(&s->last_status) : SVGV_OK;
+	if (status != SVGV_OK && status != SVGV_ERR_ARGS)
 		obs_properties_add_text(props, S_INFO, obs_module_text("LoadError"), OBS_TEXT_INFO);
 
 	return props;
@@ -293,5 +463,6 @@ struct obs_source_info svg_vector_source = {
 	.get_properties = svgv_properties,
 	.get_width = svgv_width,
 	.get_height = svgv_height,
+	.video_tick = svgv_tick,
 	.video_render = svgv_render_video,
 };
