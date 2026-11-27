@@ -35,7 +35,10 @@ if(ENABLE_QT)
   )
 endif()
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/svg-vector-source.c src/svg-raster.c)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE src/plugin-main.c src/svg-vector-source.c src/svg-raster.c src/font-index.c
+)
 target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ThorVG::thorvg)
 # ThorVG es C++: el módulo se enlaza con el enlazador de C++
 set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)

@@ -212,6 +212,24 @@ int main(int argc, char **argv)
 	update_and_wait(src, s);
 	CHECK(obs_source_get_width(src) == 120, "recupera: ancho %u", obs_source_get_width(src));
 
+	// 5b. Texto con fuente del sistema (CSS en <style>)
+	obs_data_set_string(s, "text",
+			    "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
+			    "<style>.t { font-family: 'No Existe', serif; font-size: 40px; }</style>"
+			    "<text class='t' x='4' y='46' fill='#000'>Texto &amp; SVG</text></svg>");
+	obs_data_set_int(s, "fit", 0);
+	update_and_wait(src, s);
+	CHECK(wait_width(src, 200, 3000), "texto: ancho %u", obs_source_get_width(src));
+	px = capture(src, &w, &h);
+	if (px) {
+		size_t ink = 0;
+		for (size_t i = 0; i < (size_t)w * h; i++)
+			ink += px[i * 4 + 3] > 0;
+		CHECK(ink > 1000, "texto: solo %zu píxeles con tinta", ink);
+		save_pam(out_dir, "obs-text", px, w, h);
+		bfree(px);
+	}
+
 	obs_data_release(s);
 	obs_source_release(src);
 

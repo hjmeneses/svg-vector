@@ -24,6 +24,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -58,6 +59,13 @@ struct svgv_image {
 // Una vez por proceso. threads = hilos extra de ThorVG (0 = solo el que llama).
 bool svgv_init(unsigned threads);
 void svgv_term(void);
+
+/*
+ * Fuentes para <text>: se buscan en las carpetas del sistema y del usuario la primera vez que
+ * un SVG tiene texto. svgv_add_font_dir agrega una carpeta (antes de ese primer uso).
+ */
+void svgv_add_font_dir(const char *dir);
+size_t svgv_font_count(void); // familias indexadas (0 si todavía no hubo texto)
 
 // Versión de ThorVG, para el log
 const char *svgv_engine_version(void);

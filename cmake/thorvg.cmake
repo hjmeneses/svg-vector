@@ -4,8 +4,8 @@
 # compilamos aquí como biblioteca estática: los tres CI quedan con una sola herramienta (CMake)
 # y no hay que instalar meson ni activar el entorno de MSVC para él.
 #
-# Solo se compila lo que usa el plugin: motor de CPU, cargador SVG (+ raw) y la API en C.
-# Para agregar Lottie o texto, sumar sus carpetas de src/loaders y su THORVG_*_SUPPORT abajo.
+# Solo se compila lo que usa el plugin: motor de CPU, cargadores SVG, raw y sfnt (TTF/OTF, para
+# <text>) y la API en C. Para agregar Lottie, sumar su carpeta de src/loaders y su THORVG_*_SUPPORT.
 
 include_guard(GLOBAL)
 
@@ -33,10 +33,46 @@ string(APPEND _tvg_config_content "#define THORVG_PARTIAL_RENDER_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_SVG_LOADER_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_CAPI_BINDING_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_FILE_IO_SUPPORT 1\n")
+# Fuentes TrueType y OpenType, para <text> en SVG
+string(APPEND _tvg_config_content "#define THORVG_SFNT_LOADER_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_TTF_LOADER_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_OTF_LOADER_SUPPORT 1\n")
 if(THORVG_THREADS)
   string(APPEND _tvg_config_content "#define THORVG_THREAD_SUPPORT 1\n")
 endif()
 file(CONFIGURE OUTPUT "${_tvg_config}" CONTENT "${_tvg_config_content}")
+
+# Parches propios sobre el cargador SVG (patches/thorvg-svg-text.patch): font-family y font-size
+# en style="" y CSS, y entidades XML en el texto. Se aplican a una copia en la carpeta de build;
+# el submódulo queda intacto.
+set(_tvg_patch "${CMAKE_CURRENT_LIST_DIR}/../patches/thorvg-svg-text.patch")
+cmake_path(NORMAL_PATH _tvg_patch)
+set(_tvg_patched "${CMAKE_CURRENT_BINARY_DIR}/thorvg-patched")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_tvg_patch}")
+
+file(REMOVE_RECURSE "${_tvg_patched}")
+file(COPY "${THORVG_DIR}/src/loaders/svg" DESTINATION "${_tvg_patched}/src/loaders")
+# En Windows el checkout puede traer CRLF; el parche es LF
+file(GLOB _tvg_svg_files "${_tvg_patched}/src/loaders/svg/*")
+foreach(_f IN LISTS _tvg_svg_files)
+  file(READ "${_f}" _content)
+  string(REPLACE "\r\n" "\n" _content "${_content}")
+  file(WRITE "${_f}" "${_content}")
+endforeach()
+
+find_package(Git REQUIRED)
+# Sin GIT_CEILING_DIRECTORIES, git apply detectaría el repo del plugin y aplicaría las rutas desde su raíz
+execute_process(
+  COMMAND
+    "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}" "${GIT_EXECUTABLE}" apply
+    --whitespace=nowarn "${_tvg_patch}"
+  WORKING_DIRECTORY "${_tvg_patched}"
+  RESULT_VARIABLE _tvg_patch_result
+  ERROR_VARIABLE _tvg_patch_error
+)
+if(NOT _tvg_patch_result EQUAL 0)
+  message(FATAL_ERROR "No se pudo aplicar ${_tvg_patch} a ThorVG ${THORVG_VERSION}:\n${_tvg_patch_error}")
+endif()
 
 file(
   GLOB _tvg_sources
@@ -44,8 +80,9 @@ file(
   "${THORVG_DIR}/src/common/*.cpp"
   "${THORVG_DIR}/src/renderer/*.cpp"
   "${THORVG_DIR}/src/renderer/cpu_engine/*.cpp"
-  "${THORVG_DIR}/src/loaders/svg/*.cpp"
+  "${_tvg_patched}/src/loaders/svg/*.cpp"
   "${THORVG_DIR}/src/loaders/raw/*.cpp"
+  "${THORVG_DIR}/src/loaders/sfnt/*.cpp"
   "${THORVG_DIR}/src/bindings/capi/*.cpp"
 )
 
@@ -62,8 +99,9 @@ target_include_directories(
     "${THORVG_DIR}/src/renderer"
     "${THORVG_DIR}/src/renderer/cpu_engine"
     "${THORVG_DIR}/src/loaders"
-    "${THORVG_DIR}/src/loaders/svg"
+    "${_tvg_patched}/src/loaders/svg"
     "${THORVG_DIR}/src/loaders/raw"
+    "${THORVG_DIR}/src/loaders/sfnt"
 )
 
 target_compile_definitions(thorvg PUBLIC TVG_STATIC PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)

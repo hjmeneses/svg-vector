@@ -4,6 +4,7 @@
  */
 
 #include "svg-raster.h"
+#include "font-index.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -158,6 +159,118 @@ static void test_premultiplied(void)
 	svgv_image_free(&img);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Texto                                                                     */
+
+// Píxeles con tinta de un SVG de 160 × 60; con hash para comparar dos dibujos
+static size_t render_ink(const char *svg, uint32_t *hash, const char *save_as)
+{
+	struct svgv_image img;
+	enum svgv_status st = svgv_render(svg, false, SVGV_FIT_NATIVE, 0, 0, 1.0f, &img);
+	if (st != SVGV_OK)
+		return 0;
+	size_t ink = 0;
+	uint32_t h = 2166136261u;
+	for (size_t i = 0; i < (size_t)img.width * img.height; i++) {
+		const uint8_t a = ((const uint8_t *)(img.pixels + i))[3];
+		ink += a > 0;
+		h = (h ^ a) * 16777619u;
+	}
+	if (hash)
+		*hash = h;
+	if (save_as)
+		save_pam(&img, save_as);
+	svgv_image_free(&img);
+	return ink;
+}
+
+#define TEXT_SVG(attrs) \
+	"<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>" \
+	"<text x='4' y='44' font-size='36' fill='#000' " attrs ">Ag&amp;1</text></svg>"
+
+static void test_text(void)
+{
+	uint32_t h_sans = 0, h_serif = 0, h_mono = 0, h_css = 0;
+
+	size_t ink = render_ink(TEXT_SVG(""), NULL, "text-default");
+	CHECK(ink > 300, "texto sin font-family: %zu píxeles con tinta", ink);
+	printf("fuentes indexadas: %zu\n", svgv_font_count());
+	CHECK(svgv_font_count() > 0, "no se encontró ninguna fuente en el sistema");
+
+	ink = render_ink(TEXT_SVG("font-family='sans-serif'"), &h_sans, "text-sans");
+	CHECK(ink > 300, "sans-serif: %zu", ink);
+	ink = render_ink(TEXT_SVG("font-family='serif'"), &h_serif, "text-serif");
+	CHECK(ink > 300, "serif: %zu", ink);
+	ink = render_ink(TEXT_SVG("font-family=\"'Fuente Que No Existe', monospace\""), &h_mono, "text-mono");
+	CHECK(ink > 300, "lista con comillas y genérico: %zu", ink);
+	CHECK(h_sans != h_serif && h_serif != h_mono && h_sans != h_mono,
+	      "sans, serif y monospace se ven iguales: no se está eligiendo la fuente");
+
+	// Una sola fuente desconocida cae en la sans-serif del sistema, no en cualquiera
+	uint32_t h_unknown = 0;
+	ink = render_ink(TEXT_SVG("font-family='NoExiste'"), &h_unknown, NULL);
+	CHECK(ink > 300 && h_unknown == h_sans, "desconocida: %zu píxeles, igual a sans-serif: %d", ink,
+	      h_unknown == h_sans);
+
+	// CSS en <style> por clase
+	ink = render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+			 "<style>.t { font-family: monospace; }</style>"
+			 "<text class='t' x='4' y='44' font-size='36' fill='#000'>Ag&amp;1</text></svg>",
+			 &h_css, NULL);
+	CHECK(ink > 300 && h_css == h_mono, "CSS por clase: %zu píxeles, igual a monospace: %d", ink, h_css == h_mono);
+
+	// CSS en style=""
+	uint32_t h_style = 0;
+	ink = render_ink(TEXT_SVG("style='font-family: serif'"), &h_style, NULL);
+	CHECK(ink > 300 && h_style == h_serif, "style=\"\": %zu, igual a serif: %d", ink, h_style == h_serif);
+
+	// Entidades XML en el texto: "&amp;" debe dibujarse como "&", igual que &#x26;
+	uint32_t h_ent = 0, h_lit = 0, h_short = 0;
+	render_ink(TEXT_SVG("font-family='serif'"), &h_ent, "text-entity"); // contiene &amp;
+	render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+		   "<text x='4' y='44' font-size='36' fill='#000' font-family='serif'>Ag&#x26;1</text></svg>",
+		   &h_lit, NULL);
+	CHECK(h_ent == h_lit, "&amp; y &#x26; no se dibujan igual: alguna entidad no se decodificó");
+	render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+		   "<text x='4' y='44' font-size='36' fill='#000' font-family='serif'>Ag&amp;amp;1</text></svg>",
+		   &h_short, NULL);
+	CHECK(h_short != h_ent, "&amp;amp; se dibuja igual que &amp;: se decodificó dos veces");
+}
+
+// Colecciones .ttc: solo si el sistema tiene alguna conocida
+static void test_ttc(void)
+{
+	// Las CJK de Noto son CFF CID-keyed: ThorVG no las soporta, el índice las debe excluir
+	struct font_match cid;
+	CHECK(!fonts_find("noto sans cjk jp", &cid), "una fuente CID-keyed quedó en el índice: %s", cid.path);
+
+	static const char *const candidates[] = {"wenquanyi zen hei", "helvetica", "cambria", "noto serif cjk jp",
+						 NULL};
+	for (const char *const *c = candidates; *c; c++) {
+		struct font_match m;
+		if (!fonts_find(*c, &m) || !strstr(m.path, ".ttc"))
+			continue;
+		size_t size;
+		uint8_t *data = fonts_read_sfnt(&m, &size);
+		CHECK(data && size > 12, ".ttc '%s' (%s #%u): no se pudo extraer", *c, m.path, m.ttc_index);
+		if (data) {
+			const uint32_t v = ((uint32_t)data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3];
+			CHECK(v == 0x00010000 || v == 0x4F54544F || v == 0x74727565, ".ttc '%s': cabecera %08x", *c, v);
+			free(data);
+		}
+		char svg[512];
+		snprintf(svg, sizeof(svg),
+			 "<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+			 "<text x='4' y='44' font-size='36' font-family='%s'>Ag1</text></svg>",
+			 *c);
+		size_t ink = render_ink(svg, NULL, "text-ttc");
+		CHECK(ink > 300, ".ttc '%s': %zu píxeles con tinta", *c, ink);
+		printf(".ttc probado: %s (%s #%u)\n", *c, m.path, m.ttc_index);
+		return;
+	}
+	printf(".ttc: ninguna colección conocida en este sistema, se omite\n");
+}
+
 static void test_errors(void)
 {
 	struct svgv_image img;
@@ -202,6 +315,8 @@ int main(int argc, char **argv)
 	test_output_size();
 	test_premultiplied();
 	test_errors();
+	test_text();
+	test_ttc();
 	test_file(out_dir);
 
 	svgv_term();

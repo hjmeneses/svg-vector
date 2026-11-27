@@ -8,7 +8,7 @@ set(CMAKE_CXX_STANDARD 17)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/thorvg.cmake")
 
-add_executable(test_render test_render.c ../src/svg-raster.c)
+add_executable(test_render test_render.c ../src/svg-raster.c ../src/font-index.c)
 target_include_directories(test_render PRIVATE ../src)
 target_link_libraries(test_render PRIVATE ThorVG::thorvg $<$<NOT:$<PLATFORM_ID:Windows>>:m>)
 # ThorVG es C++: el ejecutable se enlaza con el enlazador de C++
