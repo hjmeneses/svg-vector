@@ -1,0 +1,97 @@
+# ThorVG compilado desde sus fuentes (submódulo deps/thorvg, fijado en v1.1.0).
+#
+# ThorVG usa meson, pero sus fuentes son C++14 plano y solo necesitan un config.h, así que lo
+# compilamos aquí como biblioteca estática: los tres CI quedan con una sola herramienta (CMake)
+# y no hay que instalar meson ni activar el entorno de MSVC para él.
+#
+# Solo se compila lo que usa el plugin: motor de CPU, cargador SVG (+ raw) y la API en C.
+# Para agregar Lottie o texto, sumar sus carpetas de src/loaders y su THORVG_*_SUPPORT abajo.
+
+include_guard(GLOBAL)
+
+set(THORVG_DIR "${CMAKE_CURRENT_LIST_DIR}/../deps/thorvg")
+cmake_path(NORMAL_PATH THORVG_DIR)
+
+if(NOT EXISTS "${THORVG_DIR}/inc/thorvg.h")
+  message(
+    FATAL_ERROR
+    "No encuentro ThorVG en ${THORVG_DIR}.\n"
+    "Inicializa el submódulo: git submodule update --init --recursive"
+  )
+endif()
+
+# Versión desde meson.build, para no duplicarla
+file(STRINGS "${THORVG_DIR}/meson.build" _tvg_version_line REGEX "^[ \t]*version[ \t]*:")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" THORVG_VERSION "${_tvg_version_line}")
+
+option(THORVG_THREADS "ThorVG: rasterizar con varios hilos" ON)
+
+set(_tvg_config "${CMAKE_CURRENT_BINARY_DIR}/thorvg/config.h")
+set(_tvg_config_content "#pragma once\n#define THORVG_VERSION_STRING \"${THORVG_VERSION}\"\n")
+string(APPEND _tvg_config_content "#define THORVG_CPU_ENGINE_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_PARTIAL_RENDER_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_SVG_LOADER_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_CAPI_BINDING_SUPPORT 1\n")
+string(APPEND _tvg_config_content "#define THORVG_FILE_IO_SUPPORT 1\n")
+if(THORVG_THREADS)
+  string(APPEND _tvg_config_content "#define THORVG_THREAD_SUPPORT 1\n")
+endif()
+file(CONFIGURE OUTPUT "${_tvg_config}" CONTENT "${_tvg_config_content}")
+
+file(
+  GLOB _tvg_sources
+  CONFIGURE_DEPENDS
+  "${THORVG_DIR}/src/common/*.cpp"
+  "${THORVG_DIR}/src/renderer/*.cpp"
+  "${THORVG_DIR}/src/renderer/cpu_engine/*.cpp"
+  "${THORVG_DIR}/src/loaders/svg/*.cpp"
+  "${THORVG_DIR}/src/loaders/raw/*.cpp"
+  "${THORVG_DIR}/src/bindings/capi/*.cpp"
+)
+
+add_library(thorvg STATIC ${_tvg_sources})
+add_library(ThorVG::thorvg ALIAS thorvg)
+
+# SYSTEM: sus headers públicos no deben disparar los warnings-como-errores del plugin
+target_include_directories(thorvg SYSTEM PUBLIC "${THORVG_DIR}/inc" "${THORVG_DIR}/src/bindings/capi")
+target_include_directories(
+  thorvg
+  PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/thorvg"
+    "${THORVG_DIR}/src/common"
+    "${THORVG_DIR}/src/renderer"
+    "${THORVG_DIR}/src/renderer/cpu_engine"
+    "${THORVG_DIR}/src/loaders"
+    "${THORVG_DIR}/src/loaders/svg"
+    "${THORVG_DIR}/src/loaders/raw"
+)
+
+target_compile_definitions(thorvg PUBLIC TVG_STATIC PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)
+
+target_compile_features(thorvg PRIVATE cxx_std_14)
+
+# Código de terceros: no hereda los warnings-como-errores de la plantilla de OBS
+set_target_properties(
+  thorvg
+  PROPERTIES
+    COMPILE_WARNING_AS_ERROR OFF
+    POSITION_INDEPENDENT_CODE ON
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    XCODE_ATTRIBUTE_GCC_TREAT_WARNINGS_AS_ERRORS NO
+    XCODE_ATTRIBUTE_WARNING_CFLAGS ""
+    FOLDER "deps"
+)
+target_compile_options(
+  thorvg
+  PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W0>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-w>
+    # Igual que su meson.build: sin excepciones ni RTTI, matemática rápida
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-fno-exceptions;-fno-rtti;-fno-math-errno>
+)
+
+if(THORVG_THREADS AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_link_libraries(thorvg PUBLIC Threads::Threads)
+endif()
