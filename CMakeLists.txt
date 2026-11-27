@@ -11,6 +11,7 @@ include(compilerconfig)
 include(defaults)
 include(helpers)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/thorvg.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/harfbuzz.cmake")
 
 add_library(${CMAKE_PROJECT_NAME} MODULE)
 
@@ -37,9 +38,9 @@ endif()
 
 target_sources(
   ${CMAKE_PROJECT_NAME}
-  PRIVATE src/plugin-main.c src/svg-vector-source.c src/svg-raster.c src/font-index.c
+  PRIVATE src/plugin-main.c src/svg-vector-source.c src/svg-raster.c src/font-index.c src/text-shaper.c
 )
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ThorVG::thorvg)
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ThorVG::thorvg HarfBuzz::harfbuzz)
 # ThorVG es C++: el módulo se enlaza con el enlazador de C++
 set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 # ThorVG redefine operator new/delete: en Linux no se exportan desde el plugin

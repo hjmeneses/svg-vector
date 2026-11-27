@@ -18,8 +18,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 /*
  * Índice de las fuentes instaladas, en C portable: recorre las carpetas de fuentes del sistema
- * y del usuario y lee la tabla 'name' de cada .ttf/.otf/.ttc (sin fontconfig, CoreText ni el
- * registro de Windows). No es seguro entre hilos: quien lo use debe serializar las llamadas.
+ * y del usuario y lee las tablas 'name', 'OS/2', 'head' y 'fvar' de cada .ttf/.otf/.ttc (sin
+ * fontconfig, CoreText ni el registro de Windows). No es seguro entre hilos: quien lo use debe
+ * serializar las llamadas.
  */
 
 #pragma once
@@ -35,6 +36,9 @@ extern "C" {
 struct font_match {
 	const char *path;   // archivo de la fuente (UTF-8)
 	uint32_t ttc_index; // subfuente dentro de un .ttc (0 en .ttf/.otf)
+	uint16_t weight;    // peso real de la cara elegida (100..900)
+	bool italic;        // true si la cara ya es cursiva/oblicua
+	bool variable;      // true si tiene tabla fvar (fuente variable)
 };
 
 // Carpeta extra donde buscar (antes de construir el índice). Copia la cadena.
@@ -46,18 +50,27 @@ void fonts_build(void);
 // Familias indexadas (nombres distintos)
 size_t fonts_count(void);
 
-// Busca una familia por nombre, sin distinguir mayúsculas (ASCII). Prefiere el estilo normal.
+// Busca una familia por nombre, sin distinguir mayúsculas (ASCII), eligiendo el mejor peso/estilo.
+bool fonts_find_styled(const char *family, int weight, bool italic, struct font_match *out);
+
+// Busca una familia con peso 400 y estilo normal.
 bool fonts_find(const char *family, struct font_match *out);
 
 /*
- * Resuelve una lista de CSS como "'Open Sans', Arial, sans-serif": la primera que exista,
- * con los genéricos (sans-serif, serif, monospace, cursive, fantasy, system-ui) traducidos a
- * fuentes comunes de cada sistema. Si nada existe, usa la sans-serif por defecto.
+ * Resuelve una lista de CSS como "'Open Sans', Arial, sans-serif" a una cadena ordenada de fuentes
+ * candidatas (para fallback por glifo), añadiendo fuentes de respaldo del sistema al final sin
+ * duplicar (path, ttc_index). Devuelve cuántas entradas se escribieron en 'out' (hasta max_out).
  */
+size_t fonts_resolve_chain(const char *css_list, int weight, bool italic, struct font_match *out, size_t max_out);
+
+// Primer candidato de la lista CSS (peso 400, normal).
 bool fonts_resolve_list(const char *css_list, struct font_match *out);
 
+// Lee el archivo completo en memoria (liberar con free). Útil para hb_blob_create (soporta .ttc).
+uint8_t *fonts_read_file(const char *path, size_t *size);
+
 /*
- * Lee la fuente como un sfnt suelto, listo para ThorVG: de un .ttc saca la subfuente pedida.
+ * Lee la fuente como un sfnt suelto: de un .ttc saca la subfuente pedida.
  * Devuelve un buffer de malloc (liberar con free) o NULL.
  */
 uint8_t *fonts_read_sfnt(const struct font_match *m, size_t *size);

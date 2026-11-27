@@ -20,6 +20,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <plugin-support.h>
 
 #include "svg-raster.h"
+#include "text-shaper.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -39,7 +40,8 @@ bool obs_module_load(void)
 		return false;
 	}
 	obs_register_source(&svg_vector_source);
-	obs_log(LOG_INFO, "plugin loaded successfully (version %s, ThorVG %s)", PLUGIN_VERSION, svgv_engine_version());
+	obs_log(LOG_INFO, "plugin loaded successfully (version %s, ThorVG %s, HarfBuzz %s)", PLUGIN_VERSION,
+		svgv_engine_version(), svgv_shaper_version());
 	return true;
 }
 

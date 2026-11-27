@@ -17,9 +17,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 */
 
 #include "svg-raster.h"
-#include "font-index.h"
+#include "text-shaper.h"
 
-#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,211 +27,15 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#else
-#include <pthread.h>
 #endif
 
 #include <thorvg_capi.h>
 
-/* ------------------------------------------------------------------------- */
-/* Fuentes para <text>                                                       */
-
-/*
- * ThorVG busca la fuente de un <text> por el valor exacto de font-family entre las que tenga
- * cargadas, y si no la encuentra usa la primera que haya. No conoce las fuentes del sistema.
- * Por eso, antes de cargar un SVG con texto, se leen sus font-family, se resuelven con el
- * índice de fuentes del sistema y se registran en ThorVG con ese nombre exacto.
- *
- * El registro es global (ThorVG también lo es) y lo comparten todas las fuentes de OBS, que
- * rasterizan en hilos distintos: todo pasa bajo fonts_lock.
- */
-
-#ifdef _WIN32
-static SRWLOCK fonts_lock = SRWLOCK_INIT;
-#define FONTS_LOCK() AcquireSRWLockExclusive(&fonts_lock)
-#define FONTS_UNLOCK() ReleaseSRWLockExclusive(&fonts_lock)
-#else
-static pthread_mutex_t fonts_lock = PTHREAD_MUTEX_INITIALIZER;
-#define FONTS_LOCK() pthread_mutex_lock(&fonts_lock)
-#define FONTS_UNLOCK() pthread_mutex_unlock(&fonts_lock)
-#endif
-
-struct font_data {
-	char *path;
-	uint32_t ttc_index;
-	uint8_t *data; // ThorVG lo usa sin copiar: vive hasta svgv_term
-	size_t size;
-};
-
-static struct {
-	char **names; // nombres ya registrados en ThorVG
-	size_t names_count;
-	struct font_data *data;
-	size_t data_count;
-	bool default_registered;
-} fonts;
-
-static bool name_registered(const char *name)
+// Lee un archivo completo como texto (soporta rutas UTF-8 en Windows sin depender de fopen)
+static char *read_text_file(const char *path, size_t *out_len)
 {
-	for (size_t i = 0; i < fonts.names_count; i++)
-		if (!strcmp(fonts.names[i], name))
-			return true;
-	return false;
-}
-
-static void remember_name(const char *name)
-{
-	char **names = realloc(fonts.names, (fonts.names_count + 1) * sizeof(*names));
-	if (!names)
-		return;
-	fonts.names = names;
-	size_t n = strlen(name) + 1;
-	char *copy = malloc(n);
-	if (!copy)
-		return;
-	memcpy(copy, name, n);
-	fonts.names[fonts.names_count++] = copy;
-}
-
-// Datos de la fuente, leídos una sola vez por archivo y subfuente
-static const struct font_data *font_bytes(const struct font_match *m)
-{
-	for (size_t i = 0; i < fonts.data_count; i++)
-		if (fonts.data[i].ttc_index == m->ttc_index && !strcmp(fonts.data[i].path, m->path))
-			return fonts.data[i].data ? &fonts.data[i] : NULL;
-
-	struct font_data *arr = realloc(fonts.data, (fonts.data_count + 1) * sizeof(*arr));
-	if (!arr)
-		return NULL;
-	fonts.data = arr;
-	struct font_data *fd = &fonts.data[fonts.data_count];
-	memset(fd, 0, sizeof(*fd));
-	size_t n = strlen(m->path) + 1;
-	fd->path = malloc(n);
-	if (!fd->path)
-		return NULL;
-	memcpy(fd->path, m->path, n);
-	fd->ttc_index = m->ttc_index;
-	fd->data = fonts_read_sfnt(m, &fd->size); // si falla, queda en NULL y no se reintenta
-	fonts.data_count++;
-	return fd->data ? fd : NULL;
-}
-
-// Registra 'name' en ThorVG con la fuente que resuelva la lista 'css_list'
-static void register_font(const char *name, const char *css_list)
-{
-	if (!*name || name_registered(name))
-		return;
-	remember_name(name); // aunque falle: no reintentar en cada rasterizado
-
-	struct font_match m;
-	if (!fonts_resolve_list(css_list, &m))
-		return;
-	const struct font_data *fd = font_bytes(&m);
-	if (!fd || fd->size > UINT32_MAX)
-		return;
-	const char *mime = memcmp(fd->data, "OTTO", 4) == 0 ? "otf" : "ttf";
-	tvg_font_load_data(name, (const char *)fd->data, (uint32_t)fd->size, mime, false);
-}
-
-static bool is_space(char c)
-{
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-}
-
-// Copia [p, p+len) sin espacios al inicio ni al final
-static char *dup_trim(const char *p, size_t len)
-{
-	while (len && is_space(*p)) {
-		p++;
-		len--;
-	}
-	while (len && is_space(p[len - 1]))
-		len--;
-	char *s = malloc(len + 1);
-	if (s) {
-		memcpy(s, p, len);
-		s[len] = 0;
-	}
-	return s;
-}
-
-/*
- * Busca cada font-family del SVG, sea atributo (font-family="...") o CSS (font-family: ...;
- * en style="" o en <style>), y registra el valor tal cual y recortado: así coincide con lo
- * que ThorVG vaya a buscar venga de donde venga.
- */
-static void prepare_fonts(const char *svg)
-{
-	if (!strstr(svg, "<text"))
-		return;
-
-	FONTS_LOCK();
-	fonts_build();
-
-	// La primera fuente registrada es la que ThorVG usa para <text> sin font-family
-	if (!fonts.default_registered) {
-		fonts.default_registered = true;
-		register_font("sans-serif", "sans-serif");
-	}
-
-	for (const char *p = strstr(svg, "font-family"); p; p = strstr(p + 1, "font-family")) {
-		const char *q = p + 11;
-		while (is_space(*q))
-			q++;
-
-		const char *start, *end;
-		if (*q == '=') {
-			q++;
-			while (is_space(*q))
-				q++;
-			const char quote = *q;
-			if (quote != '"' && quote != '\'')
-				continue;
-			start = q + 1;
-			end = strchr(start, quote);
-			if (!end)
-				continue;
-		} else if (*q == ':') {
-			start = q + 1;
-			end = start;
-			while (*end && !strchr(";}<>\n", *end))
-				end++;
-			// Dentro de style="..." el valor termina en la comilla de cierre del atributo:
-			// si un tipo de comilla queda impar, se corta en la última
-			for (const char *qc = "\"'"; *qc; qc++) {
-				int count = 0;
-				const char *last = NULL;
-				for (const char *c = start; c < end; c++)
-					if (*c == *qc) {
-						count++;
-						last = c;
-					}
-				if (count % 2 && last)
-					end = last;
-			}
-		} else {
-			continue;
-		}
-
-		const size_t len = (size_t)(end - start);
-		char *raw = malloc(len + 1);
-		char *trimmed = dup_trim(start, len);
-		if (raw && trimmed) {
-			memcpy(raw, start, len);
-			raw[len] = 0;
-			register_font(raw, trimmed);
-			register_font(trimmed, trimmed);
-		}
-		free(raw);
-		free(trimmed);
-	}
-	FONTS_UNLOCK();
-}
-
-// Lee un archivo completo como texto (para buscar las fuentes de un SVG en disco)
-static char *read_text_file(const char *path)
-{
+	if (out_len)
+		*out_len = 0;
 #ifdef _WIN32
 	int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
 	wchar_t *w = n > 0 ? malloc(sizeof(wchar_t) * (size_t)n) : NULL;
@@ -254,6 +57,8 @@ static char *read_text_file(const char *path)
 			if (buf) {
 				size_t got = fread(buf, 1, (size_t)len, f);
 				buf[got] = 0;
+				if (out_len)
+					*out_len = got;
 			}
 		}
 	}
@@ -261,44 +66,50 @@ static char *read_text_file(const char *path)
 	return buf;
 }
 
+static char *parent_dir(const char *path)
+{
+	const char *sep = strrchr(path, '/');
+#ifdef _WIN32
+	const char *bsep = strrchr(path, '\\');
+	if (bsep && (!sep || bsep > sep))
+		sep = bsep;
+#endif
+	if (!sep || sep == path)
+		return NULL;
+	size_t n = (size_t)(sep - path);
+	char *dir = malloc(n + 1);
+	if (dir) {
+		memcpy(dir, path, n);
+		dir[n] = 0;
+	}
+	return dir;
+}
+
 void svgv_add_font_dir(const char *dir)
 {
-	FONTS_LOCK();
-	fonts_add_dir(dir);
-	FONTS_UNLOCK();
+	svgv_shaper_add_font_dir(dir);
 }
 
 size_t svgv_font_count(void)
 {
-	FONTS_LOCK();
-	size_t n = fonts_count();
-	FONTS_UNLOCK();
-	return n;
+	return svgv_shaper_font_count();
 }
 
 /* ------------------------------------------------------------------------- */
 
 bool svgv_init(unsigned threads)
 {
-	return tvg_engine_init(threads) == TVG_RESULT_SUCCESS;
+	if (tvg_engine_init(threads) != TVG_RESULT_SUCCESS)
+		return false;
+	svgv_set_text_shaper(svgv_shape_text);
+	return true;
 }
 
 void svgv_term(void)
 {
-	tvg_engine_term(); // primero ThorVG: usa los datos de las fuentes sin copiarlos
-
-	FONTS_LOCK();
-	for (size_t i = 0; i < fonts.names_count; i++)
-		free(fonts.names[i]);
-	free(fonts.names);
-	for (size_t i = 0; i < fonts.data_count; i++) {
-		free(fonts.data[i].path);
-		free(fonts.data[i].data);
-	}
-	free(fonts.data);
-	memset(&fonts, 0, sizeof(fonts));
-	fonts_free();
-	FONTS_UNLOCK();
+	svgv_set_text_shaper(NULL);
+	tvg_engine_term();
+	svgv_shaper_term();
 }
 
 const char *svgv_engine_version(void)
@@ -379,14 +190,18 @@ enum svgv_status svgv_render(const char *source, bool is_file, enum svgv_fit fit
 
 	Tvg_Result r;
 	if (is_file) {
-		char *text = read_text_file(source);
-		if (text) {
-			prepare_fonts(text);
-			free(text);
+		size_t len = 0;
+		char *text = read_text_file(source, &len);
+		if (!text) {
+			tvg_paint_rel(picture);
+			return SVGV_ERR_LOAD;
 		}
-		r = tvg_picture_load(picture, source);
+		char *rpath = parent_dir(source);
+		r = len > UINT32_MAX ? TVG_RESULT_INVALID_ARGUMENT
+				     : tvg_picture_load_data(picture, text, (uint32_t)len, "svg", rpath, true);
+		free(rpath);
+		free(text);
 	} else {
-		prepare_fonts(source);
 		size_t len = strlen(source);
 		r = len > UINT32_MAX ? TVG_RESULT_INVALID_ARGUMENT
 				     : tvg_picture_load_data(picture, source, (uint32_t)len, "svg", NULL, true);

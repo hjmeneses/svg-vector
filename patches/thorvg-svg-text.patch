@@ -1,32 +1,57 @@
 diff --git a/src/loaders/svg/tvgSvgCommon.h b/src/loaders/svg/tvgSvgCommon.h
-index 392e8baf..7fbbfb78 100644
+index 392e8ba..bbaf57f 100644
 --- a/src/loaders/svg/tvgSvgCommon.h
 +++ b/src/loaders/svg/tvgSvgCommon.h
-@@ -172,7 +172,9 @@ enum struct SvgStyleFlags
+@@ -172,7 +172,11 @@ enum struct SvgStyleFlags
      StrokeDashOffset = 0x40000,
      Filter = 0x80000,
      BlendMode = 0x100000,
 -    TextAnchor = 0x200000
 +    TextAnchor = 0x200000,
 +    FontFamily = 0x400000,
-+    FontSize = 0x800000
++    FontSize = 0x800000,
++    FontWeight = 0x1000000,
++    FontStyle = 0x2000000
  };
  
  constexpr bool operator&(SvgStyleFlags a, SvgStyleFlags b)
-@@ -541,6 +543,8 @@ struct SvgStyleProperty
+@@ -404,6 +408,8 @@ struct SvgTextNode
+     float x, y;
+     float dx, dy;
+     float fontSize;
++    int fontWeight;
++    int fontStyle;
+ };
+ 
+ struct SvgGaussianBlurNode
+@@ -541,6 +547,10 @@ struct SvgStyleProperty
      SvgColor color;
      char* cssClass;
      float textAnchor;  // 0=start, 0.5=middle, 1=end
 +    char* fontFamily;  // font-family as a style property (attribute, style="" or CSS), inherited
 +    float fontSize;    // font-size as a style property, inherited; <= 0 if not set
++    int fontWeight;    // 100..900 (0 = unset)
++    int fontStyle;     // 0 = normal, 1 = italic/oblique
      SvgStyleFlags flags;
      SvgStyleFlags flagsImportance; //indicates the importance of the flag - if set, higher priority is applied (https://drafts.csswg.org/css-cascade-4/#importance)
      bool curColorSet;
+diff --git a/src/loaders/svg/tvgSvgCssStyle.h b/src/loaders/svg/tvgSvgCssStyle.h
+index 5dc9b05..9bbfe43 100644
+--- a/src/loaders/svg/tvgSvgCssStyle.h
++++ b/src/loaders/svg/tvgSvgCssStyle.h
+@@ -28,6 +28,7 @@
+ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title, SvgNodeType type);
+ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title);
+ void cssUpdateStyle(SvgNode* doc, SvgNode* style);
++void cssUpdateIdStyle(SvgNode* doc, SvgNode* style);
+ void cssCopyStyleAttr(SvgNode* to, const SvgNode* from, bool overwrite = false);
+ 
+ #endif //_TVG_SVG_CSS_STYLE_H_
 diff --git a/src/loaders/svg/tvgSvgCssStyle.cpp b/src/loaders/svg/tvgSvgCssStyle.cpp
-index 2522afd5..053ab778 100644
+index 2522afd..4e47313 100644
 --- a/src/loaders/svg/tvgSvgCssStyle.cpp
 +++ b/src/loaders/svg/tvgSvgCssStyle.cpp
-@@ -150,6 +150,16 @@ static void _copyStyle(SvgStyleProperty* to, const SvgStyleProperty* from, bool
+@@ -150,6 +150,26 @@ static void _copyStyle(SvgStyleProperty* to, const SvgStyleProperty* from, bool
          to->flags |= SvgStyleFlags::TextAnchor;
          if (from->flagsImportance & SvgStyleFlags::TextAnchor) to->flagsImportance |= SvgStyleFlags::TextAnchor;
      }
@@ -40,14 +65,50 @@ index 2522afd5..053ab778 100644
 +        to->flags |= SvgStyleFlags::FontSize;
 +        if (from->flagsImportance & SvgStyleFlags::FontSize) to->flagsImportance |= SvgStyleFlags::FontSize;
 +    }
++    if (((from->flags & SvgStyleFlags::FontWeight) && (overwrite || !(to->flags & SvgStyleFlags::FontWeight))) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::FontWeight)) {
++        to->fontWeight = from->fontWeight;
++        to->flags |= SvgStyleFlags::FontWeight;
++        if (from->flagsImportance & SvgStyleFlags::FontWeight) to->flagsImportance |= SvgStyleFlags::FontWeight;
++    }
++    if (((from->flags & SvgStyleFlags::FontStyle) && (overwrite || !(to->flags & SvgStyleFlags::FontStyle))) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::FontStyle)) {
++        to->fontStyle = from->fontStyle;
++        to->flags |= SvgStyleFlags::FontStyle;
++        if (from->flagsImportance & SvgStyleFlags::FontStyle) to->flagsImportance |= SvgStyleFlags::FontStyle;
++    }
  }
  
  
+@@ -198,6 +218,25 @@ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title)
+ }
+ 
+ 
++void cssUpdateIdStyle(SvgNode* doc, SvgNode* style)
++{
++    if (!doc || !style) return;
++    ARRAY_FOREACH(p, doc->child) {
++        if ((*p)->id) {
++            auto idLen = strlen((*p)->id);
++            auto key = tvg::malloc<char>(idLen + 2);
++            key[0] = '#';
++            memcpy(key + 1, (*p)->id, idLen + 1);
++            if (auto cssNode = cssFindStyleNode(style, key)) {
++                cssCopyStyleAttr(*p, cssNode);
++            }
++            tvg::free(key);
++        }
++        cssUpdateIdStyle(*p, style);
++    }
++}
++
++
+ void cssUpdateStyle(SvgNode* doc, SvgNode* style)
+ {
+     ARRAY_FOREACH(p, doc->child) {
 diff --git a/src/loaders/svg/tvgSvgLoader.cpp b/src/loaders/svg/tvgSvgLoader.cpp
-index 403b761a..c8f24c73 100644
+index 403b761..6f09036 100644
 --- a/src/loaders/svg/tvgSvgLoader.cpp
 +++ b/src/loaders/svg/tvgSvgLoader.cpp
-@@ -1098,6 +1098,18 @@ static void _handleTextAnchorAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* nod
+@@ -1098,15 +1098,44 @@ static void _handleTextAnchorAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* nod
      else node->style->textAnchor = 0.0f;
  }
  
@@ -63,21 +124,52 @@ index 403b761a..c8f24c73 100644
 +    node->style->fontSize = _toFontSize(ctx->parser, value);
 +}
 +
++static void _handleFontWeightAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
++{
++    node->style->flags |= SvgStyleFlags::FontWeight;
++    if (STR_AS(value, "bold") || STR_AS(value, "bolder")) node->style->fontWeight = 700;
++    else if (STR_AS(value, "lighter")) node->style->fontWeight = 300;
++    else if (STR_AS(value, "normal")) node->style->fontWeight = 400;
++    else {
++        int w = atoi(value);
++        node->style->fontWeight = (w >= 100 && w <= 900) ? w : 400;
++    }
++}
++
++static void _handleFontStyleAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
++{
++    node->style->flags |= SvgStyleFlags::FontStyle;
++    if (STR_AS(value, "italic") || !strncmp(value, "oblique", 7)) node->style->fontStyle = 1;
++    else node->style->fontStyle = 0;
++}
++
  static void _handleCssClassAttr(SvgParserContext* ctx, SvgNode* node, const char* value)
  {
      auto cssClass = &node->style->cssClass;
-@@ -1142,7 +1154,9 @@ static constexpr struct
+ 
+     _copyId(cssClass, value);
+ 
+-    if (!_cssApplyClass(node, *cssClass, ctx->cssStyle)) {
+-        ctx->nodesToStyle.push({node, *cssClass});
+-    }
++    ctx->nodesToStyle.push({node, *cssClass});
+ }
+ 
+ typedef void (*styleMethod)(SvgParserContext* ctx, SvgNode* node, const char* value);
+@@ -1142,7 +1171,11 @@ static constexpr struct
      STYLE_DEF(paint-order, PaintOrder, SvgStyleFlags::PaintOrder),
      STYLE_DEF(filter, Filter, SvgStyleFlags::Filter),
      STYLE_DEF(mix-blend-mode, MixBlendMode, SvgStyleFlags::BlendMode),
 -    STYLE_DEF(text-anchor, TextAnchor, SvgStyleFlags::TextAnchor)};
 +    STYLE_DEF(text-anchor, TextAnchor, SvgStyleFlags::TextAnchor),
 +    STYLE_DEF(font-family, FontFamily, SvgStyleFlags::FontFamily),
-+    STYLE_DEF(font-size, FontSize, SvgStyleFlags::FontSize)};
++    STYLE_DEF(font-size, FontSize, SvgStyleFlags::FontSize),
++    STYLE_DEF(font-weight, FontWeight, SvgStyleFlags::FontWeight),
++    STYLE_DEF(font-style, FontStyle, SvgStyleFlags::FontStyle)};
  
  static SvgXmlSpace _toXmlSpace(const char* str)
  {
-@@ -2172,9 +2186,7 @@ static bool _attrParseTextNode(void* data, const char* key, const char* value)
+@@ -2172,9 +2205,7 @@ static bool _attrParseTextNode(void* data, const char* key, const char* value)
          }
      }
  
@@ -88,25 +180,38 @@ index 403b761a..c8f24c73 100644
      else if (STR_AS(key, "clip-path")) _handleClipPathAttr(ctx, node, value);
      else if (STR_AS(key, "mask")) _handleMaskAttr(ctx, node, value);
      else if (STR_AS(key, "filter")) _handleFilterAttr(ctx, node, value);
-@@ -2966,6 +2978,8 @@ static void _styleInherit(SvgStyleProperty* child, const SvgStyleProperty* paren
+@@ -2966,6 +2997,10 @@ static void _styleInherit(SvgStyleProperty* child, const SvgStyleProperty* paren
      if (!(child->stroke.flags & SvgStrokeFlags::Join)) child->stroke.join = parent->stroke.join;
      if (!(child->stroke.flags & SvgStrokeFlags::Miterlimit)) child->stroke.miterlimit = parent->stroke.miterlimit;
      if (!(child->flags & SvgStyleFlags::TextAnchor)) child->textAnchor = parent->textAnchor;
 +    if (!(child->flags & SvgStyleFlags::FontFamily) && parent->fontFamily) svgUtilReplace(&child->fontFamily, parent->fontFamily);
 +    if (!(child->flags & SvgStyleFlags::FontSize)) child->fontSize = parent->fontSize;
++    if (!(child->flags & SvgStyleFlags::FontWeight)) child->fontWeight = parent->fontWeight;
++    if (!(child->flags & SvgStyleFlags::FontStyle)) child->fontStyle = parent->fontStyle;
  }
  
  
-@@ -2983,6 +2997,8 @@ static void _styleCopy(SvgStyleProperty* to, const SvgStyleProperty* from)
+@@ -2983,6 +3018,10 @@ static void _styleCopy(SvgStyleProperty* to, const SvgStyleProperty* from)
      if (from->flags & SvgStyleFlags::Display) to->display = from->display;
      if (from->flags & SvgStyleFlags::BlendMode) to->blendMode = from->blendMode;
      if (from->flags & SvgStyleFlags::TextAnchor) to->textAnchor = from->textAnchor;
 +    if ((from->flags & SvgStyleFlags::FontFamily) && from->fontFamily) svgUtilReplace(&to->fontFamily, from->fontFamily);
 +    if (from->flags & SvgStyleFlags::FontSize) to->fontSize = from->fontSize;
++    if (from->flags & SvgStyleFlags::FontWeight) to->fontWeight = from->fontWeight;
++    if (from->flags & SvgStyleFlags::FontStyle) to->fontStyle = from->fontStyle;
  
      //Fill
      to->fill.flags = (to->fill.flags | from->fill.flags);
-@@ -3391,20 +3407,84 @@ static void _svgLoaderParserXmlOpen(SvgParserContext* ctx, const char* content,
+@@ -3097,6 +3136,8 @@ static void _copyAttr(SvgNode* to, const SvgNode* from)
+             to->node.text.dx = from->node.text.dx;
+             to->node.text.dy = from->node.text.dy;
+             to->node.text.fontSize = from->node.text.fontSize;
++            to->node.text.fontWeight = from->node.text.fontWeight;
++            to->node.text.fontStyle = from->node.text.fontStyle;
+             svgUtilReplace(&to->node.text.text, from->node.text.text);
+             svgUtilReplace(&to->node.text.fontFamily, from->node.text.fontFamily);
+             break;
+@@ -3391,20 +3432,84 @@ static void _svgLoaderParserXmlOpen(SvgParserContext* ctx, const char* content,
      }
  }
  
@@ -193,7 +298,7 @@ index 403b761a..c8f24c73 100644
  }
  
  
-@@ -3443,6 +3523,7 @@ static void _free(SvgStyleProperty* style)
+@@ -3443,6 +3548,7 @@ static void _free(SvgStyleProperty* style)
      tvg::free(style->mask.url);
      tvg::free(style->filter.url);
      tvg::free(style->cssClass);
@@ -201,7 +306,22 @@ index 403b761a..c8f24c73 100644
  
      if (style->fill.paint.gradient) {
          style->fill.paint.gradient->clear();
-@@ -3674,6 +3755,19 @@ static bool _svgLoaderParser(void* data, XMLType type, const char* content, unsi
+@@ -3601,11 +3707,12 @@ static void _svgLoaderParserXmlCssStyle(SvgParserContext* ctx, const char* conte
+             TVGLOG("SVG", "Unsupported elements used in the internal CSS style sheets [Elements: %s]", tag);
+         } else if (STR_AS(tag, "stop")) {
+             TVGLOG("SVG", "Unsupported elements used in the internal CSS style sheets [Elements: %s]", tag);
+-        } else if (STR_AS(tag, "all")) {
++        } else if (STR_AS(tag, "all") || tag[0] == '#') {
+             char* tokPtr = nullptr;
+-            auto id = _parseName(name, ",", &tokPtr);
++            auto id = _parseName(tag[0] == '#' ? tag : name, ",", &tokPtr);
+ 
+             while (id) {
++                while (*id == ' ' || *id == '\t' || *id == '\n' || *id == '\r') id++;
+                 if (*id == '.') id++;
+ 
+                 if (auto cssNode = cssFindStyleNode(ctx->cssStyle, id)) {
+@@ -3674,6 +3781,21 @@ static bool _svgLoaderParser(void* data, XMLType type, const char* content, unsi
  }
  
  
@@ -211,6 +331,8 @@ index 403b761a..c8f24c73 100644
 +    if (node->type == SvgNodeType::Text || node->type == SvgNodeType::Tspan) {
 +        if (node->style->fontFamily) svgUtilReplace(&node->node.text.fontFamily, node->style->fontFamily);
 +        if (node->style->fontSize > 0.0f) node->node.text.fontSize = node->style->fontSize;
++        if (node->style->fontWeight > 0) node->node.text.fontWeight = node->style->fontWeight;
++        if (node->style->flags & SvgStyleFlags::FontStyle) node->node.text.fontStyle = node->style->fontStyle;
 +    }
 +    ARRAY_FOREACH(p, node->child) {
 +        _updateTextFont(*p);
@@ -221,7 +343,18 @@ index 403b761a..c8f24c73 100644
  static void _updateStyle(SvgNode* node, SvgStyleProperty* parentStyle)
  {
      _styleInherit(node->style, parentStyle);
-@@ -3878,6 +3972,9 @@ void SvgLoader::run(unsigned tid)
+@@ -3862,6 +3984,10 @@ void SvgLoader::run(unsigned tid)
+             if (ctx.doc) {
+                 auto defs = ctx.doc->node.doc.defs;
+ 
++                if (ctx.cssStyle) {
++                    cssUpdateIdStyle(ctx.doc, ctx.cssStyle);
++                    if (defs) cssUpdateIdStyle(defs, ctx.cssStyle);
++                }
+                 if (ctx.nodesToStyle.count > 0) _cssApplyStyleToPostponeds(ctx.nodesToStyle, ctx.cssStyle);
+                 if (ctx.cssStyle) cssUpdateStyle(ctx.doc, ctx.cssStyle);
+ 
+@@ -3878,6 +4004,9 @@ void SvgLoader::run(unsigned tid)
                  _updateStyle(ctx.doc, nullptr);
                  if (defs) _updateStyle(defs, nullptr);
  
@@ -231,3 +364,127 @@ index 403b761a..c8f24c73 100644
                  if (ctx.gradients.count > 0) _updateGradient(&ctx, ctx.doc, &ctx.gradients);
                  if (defs) _updateGradient(&ctx, ctx.doc, &defs->node.defs.gradients);
                  if (defs && ctx.gradients.count > 0) _updateGradient(&ctx, defs, &ctx.gradients);
+diff --git a/src/loaders/svg/tvgSvgBuilder.cpp b/src/loaders/svg/tvgSvgBuilder.cpp
+index ae22639..4681a00 100644
+--- a/src/loaders/svg/tvgSvgBuilder.cpp
++++ b/src/loaders/svg/tvgSvgBuilder.cpp
+@@ -928,6 +928,65 @@ static char* _processText(const char* text, SvgXmlSpace space)
+     return processed;
+ }
+ 
++struct SvgvPathSink
++{
++    void (*moveTo)(void* ctx, float x, float y);
++    void (*lineTo)(void* ctx, float x, float y);
++    void (*cubicTo)(void* ctx, float cx1, float cy1, float cx2, float cy2, float x, float y);
++    void (*close)(void* ctx);
++    void* ctx;
++};
++
++typedef bool (*SvgvTextShaperFn)(const char* utf8, const char* fontFamily, float fontSize, int fontWeight,
++                                 int fontStyle, const SvgvPathSink* sink, float* outAdvance);
++
++static SvgvTextShaperFn _svgvTextShaper = nullptr;
++
++extern "C" void svgv_set_text_shaper(SvgvTextShaperFn fn)
++{
++    _svgvTextShaper = fn;
++}
++
++static void _sinkMoveTo(void* ctx, float x, float y) { ((Shape*)ctx)->moveTo(x, y); }
++static void _sinkLineTo(void* ctx, float x, float y) { ((Shape*)ctx)->lineTo(x, y); }
++static void _sinkCubicTo(void* ctx, float cx1, float cy1, float cx2, float cy2, float x, float y)
++{
++    ((Shape*)ctx)->cubicTo(cx1, cy1, cx2, cy2, x, y);
++}
++static void _sinkClose(void* ctx) { ((Shape*)ctx)->close(); }
++
++static Shape* _buildShapedText(const SvgTextNode* textNode, SvgXmlSpace xmlSpace, float anchor, float* outAdvance)
++{
++    if (outAdvance) *outAdvance = 0.0f;
++    if (!textNode->text || !_svgvTextShaper) return nullptr;
++
++    auto processedText = _processText(textNode->text, xmlSpace);
++    if (!processedText) return nullptr;
++
++    auto shape = Shape::gen();
++    SvgvPathSink sink = {_sinkMoveTo, _sinkLineTo, _sinkCubicTo, _sinkClose, shape};
++    float advance = 0.0f;
++    bool ok = _svgvTextShaper(processedText, textNode->fontFamily, textNode->fontSize, textNode->fontWeight,
++                              textNode->fontStyle, &sink, &advance);
++    tvg::free(processedText);
++
++    if (!ok) {
++        Paint::rel(shape);
++        return nullptr;
++    }
++
++    const float tx = textNode->x + textNode->dx - anchor * advance;
++    const float ty = textNode->y + textNode->dy;
++    auto& pts = to<ShapeImpl>(shape)->rs.path.pts;
++    ARRAY_FOREACH(pt, pts) {
++        pt->x += tx;
++        pt->y += ty;
++    }
++
++    if (outAdvance) *outAdvance = advance;
++    return shape;
++}
++
+ static Text* _buildText(const SvgTextNode* textNode, SvgXmlSpace xmlSpace, const Matrix* transform)
+ {
+     if (!textNode->text) return nullptr;
+@@ -1001,6 +1060,8 @@ static void _buildTspanScene(SvgParserContext& ctx, const SvgNode* node, Scene*
+             for (auto n = child->parent; n; n = n->parent) {
+                 if (textNode.fontSize <= 0.0f) textNode.fontSize = n->node.text.fontSize;
+                 if (!textNode.fontFamily) textNode.fontFamily = n->node.text.fontFamily;
++                if (textNode.fontWeight <= 0) textNode.fontWeight = n->node.text.fontWeight;
++                if (!(child->style->flags & SvgStyleFlags::FontStyle)) textNode.fontStyle = n->node.text.fontStyle;
+                 if (xmlSpace == SvgXmlSpace::None) xmlSpace = n->xmlSpace;
+                 if (n->type == SvgNodeType::Text) break;
+             }
+@@ -1009,8 +1070,14 @@ static void _buildTspanScene(SvgParserContext& ctx, const SvgNode* node, Scene*
+             if (textNode.x == FLT_MAX) textNode.x = textPos.x;
+             if (textNode.y == FLT_MAX) textNode.y = textPos.y;
+ 
+-            auto text = _buildText(&textNode, xmlSpace, nullptr);
+-            if (text) {
++            if (_svgvTextShaper) {
++                float advance = 0.0f;
++                if (auto shape = _buildShapedText(&textNode, xmlSpace, child->style->textAnchor, &advance)) {
++                    textPos.x = textNode.x + textNode.dx + (1.0f - child->style->textAnchor) * advance;
++                    textPos.y = textNode.y + textNode.dy;
++                    scene->add(_applyProperty(ctx, (SvgNode*)child, shape, vBox, svgPath, false));
++                }
++            } else if (auto text = _buildText(&textNode, xmlSpace, nullptr)) {
+                 text->align(child->style->textAnchor, 0.0f);
+                 _updatePos(text, textNode, child->style->textAnchor, textPos);
+                 _applyTextFill(child->style, text, vBox, ctx.parser->global);
+@@ -1035,6 +1102,11 @@ static Paint* _textBuildHelper(SvgParserContext& ctx, const SvgNode* node, const
+     if (xmlSpace == SvgXmlSpace::None) xmlSpace = SvgXmlSpace::Default;
+ 
+     if (!_hasPositionedTspan(node, 0)) {
++        if (_svgvTextShaper) {
++            auto shape = _buildShapedText(textNode, xmlSpace, node->style->textAnchor, nullptr);
++            if (!shape) return nullptr;
++            return _applyProperty(ctx, (SvgNode*)node, shape, vBox, svgPath, false);
++        }
+         auto text = _buildText(textNode, xmlSpace, node->transform);
+         if (!text) return nullptr;
+         text->align(node->style->textAnchor, 0.0f);
+@@ -1049,7 +1121,14 @@ static Paint* _textBuildHelper(SvgParserContext& ctx, const SvgNode* node, const
+ 
+     Point textPos = {textNode->x, textNode->y};
+ 
+-    if (auto text = _buildText(textNode, xmlSpace, nullptr)) {
++    if (_svgvTextShaper) {
++        float advance = 0.0f;
++        if (auto shape = _buildShapedText(textNode, xmlSpace, node->style->textAnchor, &advance)) {
++            textPos.x = textNode->x + textNode->dx + (1.0f - node->style->textAnchor) * advance;
++            textPos.y = textNode->y + textNode->dy;
++            scene->add(_applyProperty(ctx, (SvgNode*)node, shape, vBox, svgPath, true));
++        }
++    } else if (auto text = _buildText(textNode, xmlSpace, nullptr)) {
+         text->align(node->style->textAnchor, 0.0f);
+         _updatePos(text, *textNode, node->style->textAnchor, textPos);
+         _applyTextFill(node->style, text, vBox, ctx.parser->global);

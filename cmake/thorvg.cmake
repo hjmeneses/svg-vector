@@ -33,10 +33,6 @@ string(APPEND _tvg_config_content "#define THORVG_PARTIAL_RENDER_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_SVG_LOADER_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_CAPI_BINDING_SUPPORT 1\n")
 string(APPEND _tvg_config_content "#define THORVG_FILE_IO_SUPPORT 1\n")
-# Fuentes TrueType y OpenType, para <text> en SVG
-string(APPEND _tvg_config_content "#define THORVG_SFNT_LOADER_SUPPORT 1\n")
-string(APPEND _tvg_config_content "#define THORVG_TTF_LOADER_SUPPORT 1\n")
-string(APPEND _tvg_config_content "#define THORVG_OTF_LOADER_SUPPORT 1\n")
 if(THORVG_THREADS)
   string(APPEND _tvg_config_content "#define THORVG_THREAD_SUPPORT 1\n")
 endif()
@@ -82,7 +78,6 @@ file(
   "${THORVG_DIR}/src/renderer/cpu_engine/*.cpp"
   "${_tvg_patched}/src/loaders/svg/*.cpp"
   "${THORVG_DIR}/src/loaders/raw/*.cpp"
-  "${THORVG_DIR}/src/loaders/sfnt/*.cpp"
   "${THORVG_DIR}/src/bindings/capi/*.cpp"
 )
 
@@ -101,7 +96,6 @@ target_include_directories(
     "${THORVG_DIR}/src/loaders"
     "${_tvg_patched}/src/loaders/svg"
     "${THORVG_DIR}/src/loaders/raw"
-    "${THORVG_DIR}/src/loaders/sfnt"
 )
 
 target_compile_definitions(thorvg PUBLIC TVG_STATIC PRIVATE $<$<PLATFORM_ID:Windows>:NOMINMAX>)

@@ -10,6 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 static int failures = 0;
 
 #define CHECK(cond, ...)                                     \
@@ -235,17 +240,52 @@ static void test_text(void)
 		   "<text x='4' y='44' font-size='36' fill='#000' font-family='serif'>Ag&amp;amp;1</text></svg>",
 		   &h_short, NULL);
 	CHECK(h_short != h_ent, "&amp;amp; se dibuja igual que &amp;: se decodificó dos veces");
+
+	// Negritas y cursivas (HarfBuzz + OS/2)
+	uint32_t h_bold = 0, h_italic = 0, h_bold_italic = 0;
+	size_t ink_norm = render_ink(TEXT_SVG("font-family='sans-serif'"), NULL, NULL);
+	size_t ink_bold = render_ink(TEXT_SVG("font-family='sans-serif' font-weight='bold'"), &h_bold, "text-bold");
+	size_t ink_italic =
+		render_ink(TEXT_SVG("font-family='sans-serif' font-style='italic'"), &h_italic, "text-italic");
+	size_t ink_bi = render_ink(TEXT_SVG("font-family='sans-serif' font-weight='700' font-style='italic'"),
+				   &h_bold_italic, "text-bold-italic");
+	CHECK(ink_bold > ink_norm && h_bold != h_sans, "negrita: tinta %zu vs normal %zu", ink_bold, ink_norm);
+	CHECK(ink_italic > 300 && h_italic != h_sans, "cursiva: tinta %zu, distinta de normal", ink_italic);
+	CHECK(ink_bi > 300 && h_bold_italic != h_bold && h_bold_italic != h_italic, "negrita cursiva: tinta %zu",
+	      ink_bi);
+
+	// Selector CSS por #id (con prioridad sobre clase)
+	uint32_t h_id = 0;
+	ink = render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+			 "<style>.c { font-family: serif; } #titulo { font-family: monospace; }</style>"
+			 "<text id='titulo' class='c' x='4' y='44' font-size='36' fill='#000'>Ag&amp;1</text></svg>",
+			 &h_id, NULL);
+	CHECK(ink > 300 && h_id == h_mono, "CSS #id sobre clase: tinta %zu, igual a monospace: %d", ink,
+	      h_id == h_mono);
+
+	// Trazo (stroke) en texto: al pasar por Shape, stroke funciona directo
+	size_t ink_stroke = render_ink(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='160' height='60'>"
+		"<text x='4' y='44' font-size='36' fill='none' stroke='#f00' stroke-width='2'>Ag1</text></svg>",
+		NULL, "text-stroke");
+	CHECK(ink_stroke > 200, "texto con stroke y fill=none: %zu píxeles", ink_stroke);
+
+	// Fallback por glifo: mezcla de latín + estrella Unicode (U+2605)
+	size_t ink_base = render_ink("<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
+				     "<text x='4' y='44' font-size='36' fill='#000' font-family='sans-serif'>Hi</text></svg>",
+				     NULL, NULL);
+	size_t ink_sym = render_ink(
+		"<svg xmlns='http://www.w3.org/2000/svg' width='200' height='60'>"
+		"<text x='4' y='44' font-size='36' fill='#000' font-family='sans-serif'>Hi \xE2\x98\x85</text></svg>",
+		NULL, "text-fallback");
+	CHECK(ink_sym > ink_base + 50, "fallback de glifo (★): %zu vs %zu", ink_sym, ink_base);
 }
 
 // Colecciones .ttc: solo si el sistema tiene alguna conocida
 static void test_ttc(void)
 {
-	// Las CJK de Noto son CFF CID-keyed: ThorVG no las soporta, el índice las debe excluir
-	struct font_match cid;
-	CHECK(!fonts_find("noto sans cjk jp", &cid), "una fuente CID-keyed quedó en el índice: %s", cid.path);
-
-	static const char *const candidates[] = {"wenquanyi zen hei", "helvetica", "cambria", "noto serif cjk jp",
-						 NULL};
+	static const char *const candidates[] = {"wenquanyi zen hei", "helvetica", "cambria", "noto sans cjk jp",
+						 "noto serif cjk jp", NULL};
 	for (const char *const *c = candidates; *c; c++) {
 		struct font_match m;
 		if (!fonts_find(*c, &m) || !strstr(m.path, ".ttc"))
@@ -282,22 +322,42 @@ static void test_errors(void)
 	CHECK(svgv_render(ring_svg, false, SVGV_FIT_WIDTH, 0, 0, 1.0f, &img) == SVGV_ERR_ARGS, "ancho en cero");
 }
 
+static FILE *open_write_utf8(const char *path)
+{
+#ifdef _WIN32
+	int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+	wchar_t *w = n > 0 ? malloc(sizeof(wchar_t) * (size_t)n) : NULL;
+	if (!w)
+		return NULL;
+	MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
+	FILE *f = _wfopen(w, L"wb");
+	free(w);
+	return f;
+#else
+	return fopen(path, "wb");
+#endif
+}
+
 static void test_file(const char *dir)
 {
 	if (!dir)
 		return;
-	char path[1024];
-	snprintf(path, sizeof(path), "%s/ring.svg", dir);
-	FILE *f = fopen(path, "wb");
-	if (!f)
-		return;
-	fputs(ring_svg, f);
-	fclose(f);
-	struct svgv_image img;
-	enum svgv_status st = svgv_render(path, true, SVGV_FIT_HEIGHT, 0, 100, 1.0f, &img);
-	CHECK(st == SVGV_OK, "desde archivo: %s", svgv_status_text(st));
-	CHECK(img.width == 200 && img.height == 100, "desde archivo: %ux%u", img.width, img.height);
-	svgv_image_free(&img);
+	static const char *const names[] = {"ring.svg", "dise\xC3\xB1o-\xC3\xA1\xC3\xA9.svg", NULL};
+	for (const char *const *n = names; *n; n++) {
+		char path[1024];
+		snprintf(path, sizeof(path), "%s/%s", dir, *n);
+		FILE *f = open_write_utf8(path);
+		CHECK(f != NULL, "no se pudo crear archivo de prueba: %s", *n);
+		if (!f)
+			continue;
+		fputs(ring_svg, f);
+		fclose(f);
+		struct svgv_image img;
+		enum svgv_status st = svgv_render(path, true, SVGV_FIT_HEIGHT, 0, 100, 1.0f, &img);
+		CHECK(st == SVGV_OK, "desde archivo (%s): %s", *n, svgv_status_text(st));
+		CHECK(img.width == 200 && img.height == 100, "desde archivo (%s): %ux%u", *n, img.width, img.height);
+		svgv_image_free(&img);
+	}
 }
 
 int main(int argc, char **argv)

@@ -38,6 +38,15 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include "svg-raster.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
+
+#define FILE_CHECK_INTERVAL 0.5f
+
 #define S_INPUT "input_type"
 #define S_FILE "file"
 #define S_TEXT "text"
@@ -58,6 +67,7 @@ struct svg_vector;
 struct svg_job {
 	struct svg_vector *s;
 	long generation;
+	char *name;
 	bool is_file;
 	char *source;
 	enum svgv_fit fit;
@@ -91,6 +101,12 @@ struct svg_vector {
 	double quality;
 	bool loaded_once;
 
+	// Detección de cambios en disco cuando la entrada es archivo
+	float check_elapsed;
+	bool file_valid;
+	uint64_t file_mtime;
+	uint64_t file_size;
+
 	// Tamaño propio del SVG actual, conocido tras el primer rasterizado de esa entrada
 	long source_generation; // pedido en que cambió la entrada (archivo, texto o tipo)
 	float native_w, native_h;
@@ -117,6 +133,7 @@ static void result_free(struct svg_result *res)
 
 static void job_free(struct svg_job *job)
 {
+	bfree(job->name);
 	bfree(job->source);
 	bfree(job);
 }
@@ -154,10 +171,9 @@ static void raster_task(void *param)
 	const double ms = (double)(os_gettime_ns() - t0) / 1e6;
 
 	if (res->status == SVGV_OK)
-		obs_log(LOG_DEBUG, "'%s': %ux%u en %.1f ms", obs_source_get_name(s->source), res->img.width,
-			res->img.height, ms);
+		obs_log(LOG_DEBUG, "'%s': %ux%u en %.1f ms", job->name, res->img.width, res->img.height, ms);
 	else
-		obs_log(LOG_WARNING, "'%s': %s", obs_source_get_name(s->source), svgv_status_text(res->status));
+		obs_log(LOG_WARNING, "'%s': %s", job->name, svgv_status_text(res->status));
 
 	// Deja el resultado; si había otro sin recoger, gana el nuevo
 	pthread_mutex_lock(&s->ready_mutex);
@@ -220,9 +236,61 @@ static void apply_result(struct svg_vector *s, struct svg_result *res)
 	obs_leave_graphics();
 }
 
+static bool file_stamp(const char *path, uint64_t *mtime, uint64_t *size)
+{
+	*mtime = 0;
+	*size = 0;
+	if (!path || !*path)
+		return false;
+#ifdef _WIN32
+	int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+	if (n <= 0)
+		return false;
+	wchar_t *w = bmalloc(sizeof(wchar_t) * (size_t)n);
+	MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
+	WIN32_FILE_ATTRIBUTE_DATA data;
+	BOOL ok = GetFileAttributesExW(w, GetFileExInfoStandard, &data);
+	bfree(w);
+	if (!ok || (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+		return false;
+	*mtime = ((uint64_t)data.ftLastWriteTime.dwHighDateTime << 32) | data.ftLastWriteTime.dwLowDateTime;
+	*size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+	return true;
+#else
+	struct stat st;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return false;
+	*mtime = (uint64_t)st.st_mtime;
+	*size = (uint64_t)st.st_size;
+	return true;
+#endif
+}
+
+static void enqueue_job(struct svg_vector *s, long generation)
+{
+	const bool is_file = s->input == INPUT_FILE;
+	const char *src = is_file ? s->file : s->text;
+	if (!src || !*src)
+		return;
+
+	const char *name = obs_source_get_name(s->source);
+	struct svg_job *job = bzalloc(sizeof(*job));
+	job->s = s;
+	job->generation = generation;
+	job->name = bstrdup(name ? name : "");
+	job->is_file = is_file;
+	job->source = bstrdup(src);
+	job->fit = (enum svgv_fit)s->fit;
+	job->width = s->width;
+	job->height = s->height;
+	job->quality = (float)s->quality;
+
+	if (!os_task_queue_queue_task(s->queue, raster_task, job))
+		job_free(job);
+}
+
 static void svgv_tick(void *data, float seconds)
 {
-	UNUSED_PARAMETER(seconds);
 	struct svg_vector *s = data;
 
 	pthread_mutex_lock(&s->ready_mutex);
@@ -233,6 +301,23 @@ static void svgv_tick(void *data, float seconds)
 	if (res) {
 		apply_result(s, res);
 		result_free(res);
+	}
+
+	// Recarga automática al modificar el .svg en disco (sin borrar la textura actual mientras tanto)
+	if (s->input == INPUT_FILE && s->file && *s->file) {
+		s->check_elapsed += seconds;
+		if (s->check_elapsed >= FILE_CHECK_INTERVAL) {
+			s->check_elapsed = 0.0f;
+			uint64_t mt = 0, sz = 0;
+			if (file_stamp(s->file, &mt, &sz) &&
+			    (!s->file_valid || mt != s->file_mtime || sz != s->file_size)) {
+				s->file_valid = true;
+				s->file_mtime = mt;
+				s->file_size = sz;
+				const long generation = os_atomic_inc_long(&s->requested);
+				enqueue_job(s, generation);
+			}
+		}
 	}
 }
 
@@ -281,6 +366,8 @@ static void svgv_update(void *data, obs_data_t *settings)
 	if (source_changed) {
 		s->source_generation = generation;
 		s->native_w = s->native_h = 0.0f;
+		clear_texture(s);
+		s->cx = s->cy = 0;
 	} else {
 		// Misma entrada: el tamaño visible cambia ya y la textura actual se estira mientras tanto
 		display_size(s, &s->cx, &s->cy);
@@ -288,6 +375,8 @@ static void svgv_update(void *data, obs_data_t *settings)
 
 	const bool is_file = input == INPUT_FILE;
 	const char *src = is_file ? s->file : s->text;
+	s->check_elapsed = 0.0f;
+	s->file_valid = is_file && file_stamp(s->file, &s->file_mtime, &s->file_size);
 	if (!src || !*src) {
 		// Sin entrada no hay nada que rasterizar; el número nuevo descarta lo que estuviera en camino
 		os_atomic_set_long(&s->last_status, SVGV_ERR_ARGS);
@@ -296,18 +385,7 @@ static void svgv_update(void *data, obs_data_t *settings)
 		return;
 	}
 
-	struct svg_job *job = bzalloc(sizeof(*job));
-	job->s = s;
-	job->generation = generation;
-	job->is_file = is_file;
-	job->source = bstrdup(src);
-	job->fit = (enum svgv_fit)fit;
-	job->width = width;
-	job->height = height;
-	job->quality = (float)quality;
-
-	if (!os_task_queue_queue_task(s->queue, raster_task, job))
-		job_free(job);
+	enqueue_job(s, generation);
 }
 
 static void svgv_destroy(void *data)

@@ -34,6 +34,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #define MAX_DEPTH 8
 #define MAX_NAME_TABLE (1u << 20)
 #define MAX_FONT_FILE (256u << 20)
+#define MAX_NAMES 32
 
 /* ------------------------------------------------------------------------- */
 /* Cadenas y archivos                                                        */
@@ -145,76 +146,156 @@ static uint32_t be32(const uint8_t *p)
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* ------------------------------------------------------------------------- */
-/* Índice                                                                    */
+static uint32_t hash_str(const char *s)
+{
+	uint32_t h = 2166136261u;
+	for (; *s; s++) {
+		h ^= (unsigned char)*s;
+		h *= 16777619u;
+	}
+	return h;
+}
 
-struct font_entry {
-	char *family; // minúsculas
+/* ------------------------------------------------------------------------- */
+/* Índice (tabla hash por familia -> lista de caras)                         */
+
+struct font_face {
 	char *path;
 	uint32_t ttc_index;
-	int score;
+	uint16_t weight; // 100..900
+	bool italic;
+	bool variable;
+	int width_penalty; // 0 = ancho normal, >0 = condensed/narrow/expanded
+};
+
+struct font_family {
+	char *name; // minúsculas
+	struct font_face *faces;
+	size_t count, cap;
 };
 
 static struct {
-	struct font_entry *items;
+	struct font_family *families;
 	size_t count, cap;
+	size_t *buckets; // índice en families + 1 (0 = vacío)
+	size_t bucket_cap;
 	char **extra_dirs;
 	size_t extra_count;
 	bool built;
 } idx;
 
-static void index_put(const char *family_lc, const char *path, uint32_t ttc_index, int score)
+static bool rehash(size_t new_cap)
+{
+	size_t *b = calloc(new_cap, sizeof(*b));
+	if (!b)
+		return false;
+	const size_t mask = new_cap - 1;
+	for (size_t i = 0; i < idx.count; i++) {
+		size_t pos = hash_str(idx.families[i].name) & mask;
+		while (b[pos])
+			pos = (pos + 1) & mask;
+		b[pos] = i + 1;
+	}
+	free(idx.buckets);
+	idx.buckets = b;
+	idx.bucket_cap = new_cap;
+	return true;
+}
+
+static struct font_family *find_family_bucket(const char *name_lc)
+{
+	if (!idx.bucket_cap)
+		return NULL;
+	const size_t mask = idx.bucket_cap - 1;
+	size_t pos = hash_str(name_lc) & mask;
+	while (idx.buckets[pos]) {
+		struct font_family *fam = &idx.families[idx.buckets[pos] - 1];
+		if (strcmp(fam->name, name_lc) == 0)
+			return fam;
+		pos = (pos + 1) & mask;
+	}
+	return NULL;
+}
+
+static struct font_family *get_or_add_family(const char *name_lc)
+{
+	struct font_family *fam = find_family_bucket(name_lc);
+	if (fam)
+		return fam;
+
+	if (idx.count * 2 >= idx.bucket_cap) {
+		size_t next = idx.bucket_cap ? idx.bucket_cap * 2 : 1024;
+		if (!rehash(next))
+			return NULL;
+	}
+	if (idx.count == idx.cap) {
+		size_t cap = idx.cap ? idx.cap * 2 : 512;
+		struct font_family *arr = realloc(idx.families, cap * sizeof(*arr));
+		if (!arr)
+			return NULL;
+		idx.families = arr;
+		idx.cap = cap;
+	}
+
+	char *name = dup_str(name_lc);
+	if (!name)
+		return NULL;
+
+	size_t slot = idx.count++;
+	fam = &idx.families[slot];
+	memset(fam, 0, sizeof(*fam));
+	fam->name = name;
+
+	const size_t mask = idx.bucket_cap - 1;
+	size_t pos = hash_str(name_lc) & mask;
+	while (idx.buckets[pos])
+		pos = (pos + 1) & mask;
+	idx.buckets[pos] = slot + 1;
+	return fam;
+}
+
+static void index_put(const char *family_lc, const char *path, uint32_t ttc_index, uint16_t weight, bool italic,
+		      bool variable, int width_penalty)
 {
 	if (!*family_lc)
 		return;
-	for (size_t i = 0; i < idx.count; i++) {
-		struct font_entry *e = &idx.items[i];
-		if (strcmp(e->family, family_lc) != 0)
-			continue;
-		if (score > e->score) {
-			char *p = dup_str(path);
-			if (!p)
-				return;
-			free(e->path);
-			e->path = p;
-			e->ttc_index = ttc_index;
-			e->score = score;
-		}
+	struct font_family *fam = get_or_add_family(family_lc);
+	if (!fam)
 		return;
-	}
-	if (idx.count == idx.cap) {
-		size_t cap = idx.cap ? idx.cap * 2 : 256;
-		struct font_entry *items = realloc(idx.items, cap * sizeof(*items));
-		if (!items)
+
+	// Evita duplicar la misma cara cuando nameID 1 y 16 coinciden
+	for (size_t i = 0; i < fam->count; i++) {
+		if (fam->faces[i].ttc_index == ttc_index && strcmp(fam->faces[i].path, path) == 0)
 			return;
-		idx.items = items;
-		idx.cap = cap;
 	}
-	struct font_entry e = {dup_str(family_lc), dup_str(path), ttc_index, score};
-	if (!e.family || !e.path) {
-		free(e.family);
-		free(e.path);
+
+	if (fam->count == fam->cap) {
+		size_t cap = fam->cap ? fam->cap * 2 : 4;
+		struct font_face *arr = realloc(fam->faces, cap * sizeof(*arr));
+		if (!arr)
+			return;
+		fam->faces = arr;
+		fam->cap = cap;
+	}
+	char *p = dup_str(path);
+	if (!p)
 		return;
-	}
-	idx.items[idx.count++] = e;
+	struct font_face f = {p, ttc_index, weight, italic, variable, width_penalty};
+	fam->faces[fam->count++] = f;
 }
 
-// Qué tan "normal" es un estilo: preferimos Regular a Bold o Italic
-static int style_score(const char *style_lc)
+static int width_penalty_from_style(const char *style_lc, uint16_t us_width_class)
 {
-	if (!style_lc || !*style_lc)
-		return 1;
-	int score = 0;
-	if (!strcmp(style_lc, "regular") || !strcmp(style_lc, "normal") || !strcmp(style_lc, "book") ||
-	    !strcmp(style_lc, "roman") || !strcmp(style_lc, "plain") || !strcmp(style_lc, "standard"))
-		score += 4;
-	if (strstr(style_lc, "italic") || strstr(style_lc, "oblique"))
-		score -= 3;
-	if (strstr(style_lc, "bold") || strstr(style_lc, "black") || strstr(style_lc, "heavy"))
-		score -= 2;
-	if (strstr(style_lc, "light") || strstr(style_lc, "thin") || strstr(style_lc, "condensed"))
-		score -= 1;
-	return score;
+	int pen = 0;
+	if (us_width_class >= 1 && us_width_class <= 9 && us_width_class != 5)
+		pen += abs((int)us_width_class - 5) * 4;
+	if (style_lc) {
+		if (strstr(style_lc, "condensed") || strstr(style_lc, "narrow") || strstr(style_lc, "compressed"))
+			pen += 10;
+		if (strstr(style_lc, "expanded") || strstr(style_lc, "extended"))
+			pen += 10;
+	}
+	return pen;
 }
 
 // UTF-16BE (plataforma 3) a UTF-8 en minúsculas
@@ -253,80 +334,7 @@ static char *utf16be_to_lower(const uint8_t *p, size_t len)
 	return out;
 }
 
-#define MAX_NAMES 32
-
-// Salta un INDEX de CFF; devuelve la posición siguiente o 0 si no cabe
-static size_t cff_skip_index(const uint8_t *b, size_t n, size_t pos, size_t *first_start, size_t *first_end)
-{
-	if (pos + 2 > n)
-		return 0;
-	const uint16_t count = be16(b + pos);
-	if (!count)
-		return pos + 2;
-	if (pos + 3 > n)
-		return 0;
-	const uint8_t off_size = b[pos + 2];
-	if (off_size < 1 || off_size > 4)
-		return 0;
-	const size_t offs = pos + 3;
-	if (offs + (size_t)(count + 1) * off_size > n)
-		return 0;
-	uint32_t o[2] = {0, 0}, last = 0;
-	for (int k = 0; k < 2; k++)
-		for (uint8_t j = 0; j < off_size; j++)
-			o[k] = (o[k] << 8) | b[offs + (size_t)k * off_size + j];
-	for (uint8_t j = 0; j < off_size; j++)
-		last = (last << 8) | b[offs + (size_t)count * off_size + j];
-	const size_t data = offs + (size_t)(count + 1) * off_size - 1; // los desplazamientos empiezan en 1
-	if (first_start) {
-		*first_start = data + o[0];
-		*first_end = data + o[1];
-	}
-	return data + last;
-}
-
-/*
- * ¿El CFF es CID-keyed (operador ROS en el Top DICT)? El lector OTF de ThorVG 1.1 no los soporta y
- * se sale de la memoria con ellos (fuentes CJK, Source Han...), así que no se indexan.
- * Devuelve 1 si es CID, 0 si no, -1 si no se pudo leer.
- */
-static int cff_is_cid(const uint8_t *b, size_t n)
-{
-	if (n < 4 || b[0] != 1)
-		return -1;
-	size_t pos = cff_skip_index(b, n, b[2], NULL, NULL); // Name INDEX
-	size_t start = 0, end = 0;
-	if (!pos || !cff_skip_index(b, n, pos, &start, &end) || end > n || start >= end) // Top DICT INDEX
-		return -1;
-	for (size_t i = start; i < end;) {
-		const uint8_t v = b[i];
-		if (v == 12) {
-			if (i + 1 < end && b[i + 1] == 30)
-				return 1;
-			i += 2;
-		} else if (v <= 21) {
-			i += 1;
-		} else if (v == 28) {
-			i += 3;
-		} else if (v == 29) {
-			i += 5;
-		} else if (v == 30) { // real: nibbles hasta 0xf
-			i++;
-			while (i < end && (b[i] & 0x0F) != 0x0F && (b[i] & 0xF0) != 0xF0)
-				i++;
-			i++;
-		} else if (v >= 32 && v <= 246) {
-			i += 1;
-		} else if (v >= 247 && v <= 254) {
-			i += 2;
-		} else {
-			return -1;
-		}
-	}
-	return 0;
-}
-
-// Lee familias (nameID 1 y 16) y estilos (2 y 17) de una fuente cuyo directorio está en 'off'
+// Lee familias (nameID 1 y 16) y estilos (OS/2, head, fvar, nameID 2/17) de una cara en 'off'
 static void index_face(FILE *f, const char *path, uint32_t off, uint32_t ttc_index)
 {
 	uint8_t hdr[12];
@@ -344,28 +352,59 @@ static void index_face(FILE *f, const char *path, uint32_t off, uint32_t ttc_ind
 		free(dir);
 		return;
 	}
-	uint32_t name_off = 0, name_len = 0, cff_off = 0, cff_len = 0;
+	uint32_t name_off = 0, name_len = 0;
+	uint32_t os2_off = 0, os2_len = 0;
+	uint32_t head_off = 0, head_len = 0;
+	bool is_variable = false;
 	for (uint16_t i = 0; i < num_tables; i++) {
-		if (!memcmp(dir + i * 16, "name", 4)) {
-			name_off = be32(dir + i * 16 + 8);
-			name_len = be32(dir + i * 16 + 12);
-		} else if (!memcmp(dir + i * 16, "CFF ", 4)) {
-			cff_off = be32(dir + i * 16 + 8);
-			cff_len = be32(dir + i * 16 + 12);
+		const uint8_t *rec = dir + i * 16;
+		if (!memcmp(rec, "name", 4)) {
+			name_off = be32(rec + 8);
+			name_len = be32(rec + 12);
+		} else if (!memcmp(rec, "OS/2", 4)) {
+			os2_off = be32(rec + 8);
+			os2_len = be32(rec + 12);
+		} else if (!memcmp(rec, "head", 4)) {
+			head_off = be32(rec + 8);
+			head_len = be32(rec + 12);
+		} else if (!memcmp(rec, "fvar", 4)) {
+			if (be32(rec + 12) >= 16)
+				is_variable = true;
 		}
 	}
 	free(dir);
 	if (!name_off || name_len < 6 || name_len > MAX_NAME_TABLE)
 		return;
 
-	// OpenType con contornos CFF: solo si ThorVG lo puede leer (sin CFF2 y sin CID)
-	if (version == 0x4F54544F) {
-		if (!cff_off || cff_len < 4)
-			return;
-		uint8_t cff[16384];
-		const size_t want = cff_len < sizeof(cff) ? cff_len : sizeof(cff);
-		if (!read_at(f, cff_off, cff, want) || cff_is_cid(cff, want) != 0)
-			return;
+	uint16_t weight = 400;
+	uint16_t width_class = 5;
+	bool italic = false;
+	bool have_os2 = false;
+
+	if (os2_off && os2_len >= 64) {
+		uint8_t os2[64];
+		if (read_at(f, os2_off, os2, sizeof(os2))) {
+			uint16_t w = be16(os2 + 4);
+			if (w >= 100 && w <= 999)
+				weight = w;
+			else if (w > 0 && w <= 9)
+				weight = (uint16_t)(w * 100);
+			width_class = be16(os2 + 6);
+			uint16_t sel = be16(os2 + 62);
+			if (sel & 0x0201u) // ITALIC (0x01) o OBLIQUE (0x200)
+				italic = true;
+			have_os2 = true;
+		}
+	}
+	if (!have_os2 && head_off && head_len >= 46) {
+		uint8_t head[46];
+		if (read_at(f, head_off, head, sizeof(head))) {
+			uint16_t mac = be16(head + 44);
+			if (mac & 0x01u)
+				weight = 700;
+			if (mac & 0x02u)
+				italic = true;
+		}
 	}
 
 	uint8_t *nt = malloc(name_len);
@@ -415,10 +454,13 @@ static void index_face(FILE *f, const char *path, uint32_t off, uint32_t ttc_ind
 	}
 	free(nt);
 
-	// El estilo tipográfico (17) es más fiel cuando existe; el 2 suele decir solo "Regular"/"Bold"
-	const int score = style_score(style17 ? style17 : style2) + (ttc_index == 0 ? 0 : -1);
+	const char *style = style17 ? style17 : style2;
+	if (!italic && style && (strstr(style, "italic") || strstr(style, "oblique")))
+		italic = true;
+	const int wpen = width_penalty_from_style(style, width_class) + (ttc_index == 0 ? 0 : 1);
+
 	for (size_t i = 0; i < nfam; i++) {
-		index_put(families[i], path, ttc_index, score);
+		index_put(families[i], path, ttc_index, weight, italic, is_variable, wpen);
 		free(families[i]);
 	}
 	free(style2);
@@ -450,9 +492,14 @@ static void index_file(const char *path)
 	fclose(f);
 }
 
-static int cmp_str(const void *a, const void *b)
+struct dir_item {
+	char *name;
+	bool is_dir;
+};
+
+static int cmp_dir_item(const void *a, const void *b)
 {
-	return strcmp(*(char *const *)a, *(char *const *)b);
+	return strcmp(((const struct dir_item *)a)->name, ((const struct dir_item *)b)->name);
 }
 
 // Recorre una carpeta en orden alfabético, para que el resultado no dependa del sistema de archivos
@@ -461,8 +508,7 @@ static void index_dir(const char *dir, int depth)
 	if (depth > MAX_DEPTH)
 		return;
 
-	char **names = NULL;
-	bool *is_dir = NULL;
+	struct dir_item *items = NULL;
 	size_t n = 0, cap = 0;
 
 #ifdef _WIN32
@@ -483,12 +529,17 @@ static void index_dir(const char *dir, int depth)
 		if (!name)
 			continue;
 		if (n == cap) {
-			cap = cap ? cap * 2 : 64;
-			names = realloc(names, cap * sizeof(*names));
-			is_dir = realloc(is_dir, cap * sizeof(*is_dir));
+			size_t ncap = cap ? cap * 2 : 64;
+			struct dir_item *grown = realloc(items, ncap * sizeof(*grown));
+			if (!grown) {
+				free(name);
+				break;
+			}
+			items = grown;
+			cap = ncap;
 		}
-		names[n] = name;
-		is_dir[n] = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		items[n].name = name;
+		items[n].is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		n++;
 	} while (FindNextFileW(h, &fd));
 	FindClose(h);
@@ -500,35 +551,36 @@ static void index_dir(const char *dir, int depth)
 	while ((ent = readdir(d))) {
 		if (ent->d_name[0] == '.')
 			continue;
+		char *name = dup_str(ent->d_name);
+		if (!name)
+			continue;
 		if (n == cap) {
-			cap = cap ? cap * 2 : 64;
-			names = realloc(names, cap * sizeof(*names));
-			is_dir = realloc(is_dir, cap * sizeof(*is_dir));
+			size_t ncap = cap ? cap * 2 : 64;
+			struct dir_item *grown = realloc(items, ncap * sizeof(*grown));
+			if (!grown) {
+				free(name);
+				break;
+			}
+			items = grown;
+			cap = ncap;
 		}
-		names[n++] = dup_str(ent->d_name);
+		items[n].name = name;
+		items[n].is_dir = false;
+		n++;
 	}
 	closedir(d);
 #endif
-	if (!names)
+	if (!items)
 		return;
 
-	// Orden alfabético (en Windows el arreglo is_dir va en paralelo: se reordena junto)
-	char **sorted = malloc(n * sizeof(*sorted));
-	if (sorted) {
-		memcpy(sorted, names, n * sizeof(*sorted));
-		qsort(sorted, n, sizeof(*sorted), cmp_str);
-	}
+	qsort(items, n, sizeof(*items), cmp_dir_item);
 
-	for (size_t i = 0; sorted && i < n; i++) {
-		char *path = join_path(dir, sorted[i]);
+	for (size_t i = 0; i < n; i++) {
+		char *path = join_path(dir, items[i].name);
 		if (!path)
 			continue;
-		bool directory = false;
-#ifdef _WIN32
-		for (size_t j = 0; j < n; j++)
-			if (names[j] == sorted[i])
-				directory = is_dir[j];
-#else
+		bool directory = items[i].is_dir;
+#ifndef _WIN32
 		struct stat st;
 		struct stat lst;
 		// Sin seguir enlaces a carpetas, para no caer en ciclos
@@ -543,21 +595,445 @@ static void index_dir(const char *dir, int depth)
 	}
 
 	for (size_t i = 0; i < n; i++)
-		free(names[i]);
-	free(names);
-	free(is_dir);
-	free(sorted);
+		free(items[i].name);
+	free(items);
 }
 
-static void index_dir_joined(const char *base, const char *sub)
+/* ------------------------------------------------------------------------- */
+/* Caché en disco del índice (validado por huella de archivos/fechas/tamaño) */
+
+#define CACHE_MAGIC "SVGVFNT1"
+
+struct fp_item {
+	char *name;
+	bool is_dir;
+	uint64_t mtime;
+	uint64_t size;
+};
+
+static int cmp_fp_item(const void *a, const void *b)
 {
-	if (!base)
-		return;
-	char *p = join_path(base, sub);
-	if (p) {
-		index_dir(p, 0);
-		free(p);
+	return strcmp(((const struct fp_item *)a)->name, ((const struct fp_item *)b)->name);
+}
+
+static uint64_t fnv64_bytes(uint64_t h, const void *data, size_t n)
+{
+	const uint8_t *p = data;
+	for (size_t i = 0; i < n; i++) {
+		h ^= p[i];
+		h *= 1099511628211ULL;
 	}
+	return h;
+}
+
+static uint64_t fnv64_u64(uint64_t h, uint64_t v)
+{
+	return fnv64_bytes(h, &v, sizeof(v));
+}
+
+static void fingerprint_dir(const char *dir, int depth, uint64_t *h)
+{
+	if (depth > MAX_DEPTH)
+		return;
+
+	struct fp_item *items = NULL;
+	size_t n = 0, cap = 0;
+
+#ifdef _WIN32
+	char *pattern = join_path(dir, "*");
+	wchar_t *wpattern = pattern ? utf8_to_wide(pattern) : NULL;
+	free(pattern);
+	WIN32_FIND_DATAW fd;
+	HANDLE fh = wpattern ? FindFirstFileW(wpattern, &fd) : INVALID_HANDLE_VALUE;
+	free(wpattern);
+	if (fh == INVALID_HANDLE_VALUE)
+		return;
+	do {
+		if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L".."))
+			continue;
+		if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+			continue;
+		bool is_d = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+		char *name = wide_to_utf8(fd.cFileName);
+		if (!name)
+			continue;
+		if (!is_d && !ends_with_ci(name, ".ttf") && !ends_with_ci(name, ".otf") && !ends_with_ci(name, ".ttc")) {
+			free(name);
+			continue;
+		}
+		if (n == cap) {
+			size_t ncap = cap ? cap * 2 : 64;
+			struct fp_item *grown = realloc(items, ncap * sizeof(*grown));
+			if (!grown) {
+				free(name);
+				break;
+			}
+			items = grown;
+			cap = ncap;
+		}
+		items[n].name = name;
+		items[n].is_dir = is_d;
+		items[n].mtime = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+		items[n].size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+		n++;
+	} while (FindNextFileW(fh, &fd));
+	FindClose(fh);
+#else
+	DIR *d = opendir(dir);
+	if (!d)
+		return;
+	struct dirent *ent;
+	while ((ent = readdir(d))) {
+		if (ent->d_name[0] == '.')
+			continue;
+		char *path = join_path(dir, ent->d_name);
+		if (!path)
+			continue;
+		struct stat lst, st;
+		bool is_d = false;
+		uint64_t mt = 0, sz = 0;
+		bool keep = false;
+		if (lstat(path, &lst) == 0 && !S_ISLNK(lst.st_mode) && stat(path, &st) == 0) {
+			if (S_ISDIR(st.st_mode)) {
+				is_d = true;
+				keep = true;
+			} else if (S_ISREG(st.st_mode) &&
+				   (ends_with_ci(ent->d_name, ".ttf") || ends_with_ci(ent->d_name, ".otf") ||
+				    ends_with_ci(ent->d_name, ".ttc"))) {
+				mt = (uint64_t)st.st_mtime;
+				sz = (uint64_t)st.st_size;
+				keep = true;
+			}
+		}
+		free(path);
+		if (!keep)
+			continue;
+		char *name = dup_str(ent->d_name);
+		if (!name)
+			continue;
+		if (n == cap) {
+			size_t ncap = cap ? cap * 2 : 64;
+			struct fp_item *grown = realloc(items, ncap * sizeof(*grown));
+			if (!grown) {
+				free(name);
+				break;
+			}
+			items = grown;
+			cap = ncap;
+		}
+		items[n].name = name;
+		items[n].is_dir = is_d;
+		items[n].mtime = mt;
+		items[n].size = sz;
+		n++;
+	}
+	closedir(d);
+#endif
+	if (!items)
+		return;
+
+	qsort(items, n, sizeof(*items), cmp_fp_item);
+
+	*h = fnv64_bytes(*h, dir, strlen(dir) + 1);
+	*h = fnv64_u64(*h, (uint64_t)n);
+	for (size_t i = 0; i < n; i++) {
+		*h = fnv64_bytes(*h, items[i].name, strlen(items[i].name) + 1);
+		if (items[i].is_dir) {
+			char *sub = join_path(dir, items[i].name);
+			if (sub) {
+				fingerprint_dir(sub, depth + 1, h);
+				free(sub);
+			}
+		} else {
+			*h = fnv64_u64(*h, items[i].mtime);
+			*h = fnv64_u64(*h, items[i].size);
+		}
+		free(items[i].name);
+	}
+	free(items);
+}
+
+static char *cache_file_path(bool create_dir)
+{
+	char *dir = NULL;
+#ifdef _WIN32
+	char *local = env_utf8(L"LOCALAPPDATA");
+	if (local) {
+		dir = join_path(local, "svg-vector");
+		free(local);
+	}
+	if (dir && create_dir) {
+		wchar_t *wd = utf8_to_wide(dir);
+		if (wd) {
+			CreateDirectoryW(wd, NULL);
+			free(wd);
+		}
+	}
+#elif defined(__APPLE__)
+	const char *home = getenv("HOME");
+	if (home && *home) {
+		char *caches = join_path(home, "Library/Caches");
+		if (caches) {
+			if (create_dir)
+				mkdir(caches, 0755);
+			dir = join_path(caches, "svg-vector");
+			free(caches);
+		}
+	}
+	if (dir && create_dir)
+		mkdir(dir, 0755);
+#else
+	const char *xdg = getenv("XDG_CACHE_HOME");
+	const char *home = getenv("HOME");
+	if (xdg && *xdg) {
+		if (create_dir)
+			mkdir(xdg, 0755);
+		dir = join_path(xdg, "svg-vector");
+	} else if (home && *home) {
+		char *c = join_path(home, ".cache");
+		if (c) {
+			if (create_dir)
+				mkdir(c, 0755);
+			dir = join_path(c, "svg-vector");
+			free(c);
+		}
+	}
+	if (dir && create_dir)
+		mkdir(dir, 0755);
+#endif
+	if (!dir)
+		return NULL;
+	char *file = join_path(dir, "fonts-v1.cache");
+	free(dir);
+	return file;
+}
+
+static bool cache_load(uint64_t expected_fp)
+{
+	char *path = cache_file_path(false);
+	if (!path)
+		return false;
+	size_t len = 0;
+	uint8_t *buf = fonts_read_file(path, &len);
+	free(path);
+	if (!buf || len < 20) {
+		free(buf);
+		return false;
+	}
+	if (memcmp(buf, CACHE_MAGIC, 8) != 0) {
+		free(buf);
+		return false;
+	}
+	uint64_t fp = 0;
+	uint32_t total = 0;
+	memcpy(&fp, buf + 8, sizeof(fp));
+	memcpy(&total, buf + 16, sizeof(total));
+	if (fp != expected_fp || total == 0 || total > 500000u) {
+		free(buf);
+		return false;
+	}
+
+	size_t pos = 20;
+	for (uint32_t i = 0; i < total; i++) {
+		if (pos + 12 > len)
+			goto corrupt;
+		uint16_t flen, plen, weight;
+		uint32_t ttc;
+		memcpy(&flen, buf + pos, 2);
+		memcpy(&plen, buf + pos + 2, 2);
+		memcpy(&ttc, buf + pos + 4, 4);
+		memcpy(&weight, buf + pos + 8, 2);
+		uint8_t flags = buf[pos + 10];
+		int8_t wpen = (int8_t)buf[pos + 11];
+		pos += 12;
+		if (!flen || !plen || pos + flen + plen > len)
+			goto corrupt;
+
+		char *fam = malloc((size_t)flen + 1);
+		char *fpath = malloc((size_t)plen + 1);
+		if (!fam || !fpath) {
+			free(fam);
+			free(fpath);
+			goto corrupt;
+		}
+		memcpy(fam, buf + pos, flen);
+		fam[flen] = 0;
+		memcpy(fpath, buf + pos + flen, plen);
+		fpath[plen] = 0;
+		pos += (size_t)flen + plen;
+
+		index_put(fam, fpath, ttc, weight, (flags & 1u) != 0, (flags & 2u) != 0, (int)wpen);
+		free(fam);
+		free(fpath);
+	}
+	free(buf);
+	return idx.count > 0;
+
+corrupt:
+	free(buf);
+	// Limpia cualquier carga parcial antes de re-escanear
+	for (size_t i = 0; i < idx.count; i++) {
+		free(idx.families[i].name);
+		for (size_t j = 0; j < idx.families[i].count; j++)
+			free(idx.families[i].faces[j].path);
+		free(idx.families[i].faces);
+	}
+	free(idx.families);
+	free(idx.buckets);
+	idx.families = NULL;
+	idx.buckets = NULL;
+	idx.count = idx.cap = idx.bucket_cap = 0;
+	return false;
+}
+
+static void cache_save(uint64_t fp)
+{
+	char *path = cache_file_path(true);
+	if (!path)
+		return;
+	size_t plen_str = strlen(path);
+	char *tmp = malloc(plen_str + 5);
+	if (!tmp) {
+		free(path);
+		return;
+	}
+	memcpy(tmp, path, plen_str);
+	memcpy(tmp + plen_str, ".tmp", 5);
+
+#ifdef _WIN32
+	wchar_t *wtmp = utf8_to_wide(tmp);
+	FILE *f = wtmp ? _wfopen(wtmp, L"wb") : NULL;
+#else
+	FILE *f = fopen(tmp, "wb");
+#endif
+	if (!f) {
+#ifdef _WIN32
+		free(wtmp);
+#endif
+		free(tmp);
+		free(path);
+		return;
+	}
+
+	uint32_t total = 0;
+	for (size_t i = 0; i < idx.count; i++) {
+		if (strlen(idx.families[i].name) > 65535u)
+			continue;
+		for (size_t j = 0; j < idx.families[i].count; j++)
+			if (strlen(idx.families[i].faces[j].path) <= 65535u)
+				total++;
+	}
+
+	bool ok = fwrite(CACHE_MAGIC, 1, 8, f) == 8 && fwrite(&fp, sizeof(fp), 1, f) == 1 &&
+		  fwrite(&total, sizeof(total), 1, f) == 1;
+
+	for (size_t i = 0; ok && i < idx.count; i++) {
+		const size_t fl = strlen(idx.families[i].name);
+		if (fl == 0 || fl > 65535u)
+			continue;
+		uint16_t flen = (uint16_t)fl;
+		for (size_t j = 0; ok && j < idx.families[i].count; j++) {
+			const struct font_face *fc = &idx.families[i].faces[j];
+			const size_t pl = strlen(fc->path);
+			if (pl == 0 || pl > 65535u)
+				continue;
+			uint16_t plen = (uint16_t)pl;
+			uint8_t flags = (uint8_t)((fc->italic ? 1u : 0u) | (fc->variable ? 2u : 0u));
+			int wp = fc->width_penalty;
+			if (wp > 127)
+				wp = 127;
+			if (wp < -128)
+				wp = -128;
+			int8_t wpen = (int8_t)wp;
+			uint8_t rec[12];
+			memcpy(rec, &flen, 2);
+			memcpy(rec + 2, &plen, 2);
+			memcpy(rec + 4, &fc->ttc_index, 4);
+			memcpy(rec + 8, &fc->weight, 2);
+			rec[10] = flags;
+			rec[11] = (uint8_t)wpen;
+			ok = fwrite(rec, 1, 12, f) == 12 && fwrite(idx.families[i].name, 1, flen, f) == flen &&
+			     fwrite(fc->path, 1, plen, f) == plen;
+		}
+	}
+	fclose(f);
+
+#ifdef _WIN32
+	if (ok) {
+		wchar_t *wpath = utf8_to_wide(path);
+		if (wpath) {
+			MoveFileExW(wtmp, wpath, MOVEFILE_REPLACE_EXISTING);
+			free(wpath);
+		}
+	} else if (wtmp) {
+		DeleteFileW(wtmp);
+	}
+	free(wtmp);
+#else
+	if (ok)
+		rename(tmp, path);
+	else
+		remove(tmp);
+#endif
+	free(tmp);
+	free(path);
+}
+
+static size_t collect_sys_dirs(char **out, size_t max_out)
+{
+	size_t n = 0;
+#ifdef _WIN32
+	char *local = env_utf8(L"LOCALAPPDATA");
+	if (local && n < max_out) {
+		char *p = join_path(local, "Microsoft/Windows/Fonts");
+		if (p)
+			out[n++] = p;
+	}
+	free(local);
+	char *windir = env_utf8(L"WINDIR");
+	if (n < max_out) {
+		char *p = join_path(windir ? windir : "C:/Windows", "Fonts");
+		if (p)
+			out[n++] = p;
+	}
+	free(windir);
+#elif defined(__APPLE__)
+	const char *home = getenv("HOME");
+	if (home && *home && n < max_out) {
+		char *p = join_path(home, "Library/Fonts");
+		if (p)
+			out[n++] = p;
+	}
+	if (n < max_out)
+		out[n++] = dup_str("/Library/Fonts");
+	if (n < max_out)
+		out[n++] = dup_str("/System/Library/Fonts");
+#else
+	const char *home = getenv("HOME");
+	const char *xdg = getenv("XDG_DATA_HOME");
+	if (xdg && *xdg && n < max_out) {
+		char *p = join_path(xdg, "fonts");
+		if (p)
+			out[n++] = p;
+	} else if (home && *home && n < max_out) {
+		char *p = join_path(home, ".local/share/fonts");
+		if (p)
+			out[n++] = p;
+	}
+	if (home && *home && n < max_out) {
+		char *p = join_path(home, ".fonts");
+		if (p)
+			out[n++] = p;
+	}
+	static const char *const fixed[] = {"/usr/local/share/fonts", "/usr/share/fonts", "/run/host/fonts",
+					    "/run/host/user-fonts", NULL};
+	for (const char *const *d = fixed; *d && n < max_out; d++) {
+		char *p = dup_str(*d);
+		if (p)
+			out[n++] = p;
+	}
+#endif
+	return n;
 }
 
 void fonts_add_dir(const char *dir)
@@ -579,35 +1055,33 @@ void fonts_build(void)
 		return;
 	idx.built = true;
 
+	char *sys_dirs[16];
+	size_t nsys = collect_sys_dirs(sys_dirs, 16);
+
+	uint64_t fp = 14695981039346656037ULL;
+	if (idx.extra_count == 0) {
+		for (size_t i = 0; i < nsys; i++)
+			if (sys_dirs[i])
+				fingerprint_dir(sys_dirs[i], 0, &fp);
+		if (cache_load(fp)) {
+			for (size_t i = 0; i < nsys; i++)
+				free(sys_dirs[i]);
+			return;
+		}
+	}
+
 	// Primero las agregadas a mano, luego usuario y sistema
 	for (size_t i = 0; i < idx.extra_count; i++)
 		index_dir(idx.extra_dirs[i], 0);
+	for (size_t i = 0; i < nsys; i++) {
+		if (sys_dirs[i]) {
+			index_dir(sys_dirs[i], 0);
+			free(sys_dirs[i]);
+		}
+	}
 
-#ifdef _WIN32
-	char *local = env_utf8(L"LOCALAPPDATA");
-	index_dir_joined(local, "Microsoft/Windows/Fonts");
-	free(local);
-	char *windir = env_utf8(L"WINDIR");
-	index_dir_joined(windir ? windir : "C:/Windows", "Fonts");
-	free(windir);
-#elif defined(__APPLE__)
-	index_dir_joined(getenv("HOME"), "Library/Fonts");
-	index_dir("/Library/Fonts", 0);
-	index_dir("/System/Library/Fonts", 0);
-#else
-	const char *home = getenv("HOME");
-	const char *xdg = getenv("XDG_DATA_HOME");
-	if (xdg && *xdg)
-		index_dir_joined(xdg, "fonts");
-	else
-		index_dir_joined(home, ".local/share/fonts");
-	index_dir_joined(home, ".fonts");
-	index_dir("/usr/local/share/fonts", 0);
-	index_dir("/usr/share/fonts", 0);
-	// OBS en Flatpak ve las fuentes del sistema anfitrión aquí
-	index_dir("/run/host/fonts", 0);
-	index_dir("/run/host/user-fonts", 0);
-#endif
+	if (idx.extra_count == 0 && idx.count > 0)
+		cache_save(fp);
 }
 
 size_t fonts_count(void)
@@ -615,28 +1089,68 @@ size_t fonts_count(void)
 	return idx.count;
 }
 
-bool fonts_find(const char *family, struct font_match *out)
+static int face_distance(const struct font_face *f, int weight, bool italic)
+{
+	int cost = 0;
+	if (f->italic != italic)
+		cost += 2000;
+	// Una fuente variable puede cubrir cualquier peso vía eje 'wght'
+	if (!f->variable) {
+		int diff = (int)f->weight - weight;
+		int adiff = diff < 0 ? -diff : diff;
+		cost += adiff * 2;
+		// Desempate estilo CSS: para pesos pesados preferimos más grueso; para ligeros, más fino
+		if (weight >= 600 && diff < 0)
+			cost += 1;
+		else if (weight <= 400 && diff > 0)
+			cost += 1;
+	}
+	cost += f->width_penalty;
+	return cost;
+}
+
+bool fonts_find_styled(const char *family, int weight, bool italic, struct font_match *out)
 {
 	if (!family)
 		return false;
+	if (weight < 100)
+		weight = 400;
+	if (weight > 900)
+		weight = 900;
+
 	char *lc = dup_lower_trim(family, strlen(family));
 	if (!lc)
 		return false;
-	bool found = false;
-	for (size_t i = 0; i < idx.count; i++) {
-		if (!strcmp(idx.items[i].family, lc)) {
-			out->path = idx.items[i].path;
-			out->ttc_index = idx.items[i].ttc_index;
-			found = true;
-			break;
+	struct font_family *fam = find_family_bucket(lc);
+	free(lc);
+	if (!fam || !fam->count)
+		return false;
+
+	const struct font_face *best = &fam->faces[0];
+	int best_cost = face_distance(best, weight, italic);
+	for (size_t i = 1; i < fam->count; i++) {
+		int c = face_distance(&fam->faces[i], weight, italic);
+		if (c < best_cost) {
+			best = &fam->faces[i];
+			best_cost = c;
 		}
 	}
-	free(lc);
-	return found;
+
+	out->path = best->path;
+	out->ttc_index = best->ttc_index;
+	out->weight = best->weight;
+	out->italic = best->italic;
+	out->variable = best->variable;
+	return true;
+}
+
+bool fonts_find(const char *family, struct font_match *out)
+{
+	return fonts_find_styled(family, 400, false, out);
 }
 
 /* ------------------------------------------------------------------------- */
-/* Listas de CSS y genéricos                                                 */
+/* Listas de CSS, genéricos y cadena de fallback                             */
 
 static const char *const generic_sans[] = {"arial",       "helvetica", "helvetica neue", "segoe ui", "liberation sans",
 					   "dejavu sans", "noto sans", "open sans",      "freesans", "cantarell",
@@ -651,10 +1165,17 @@ static const char *const generic_fantasy[] = {"impact", "papyrus", NULL};
 static const char *const generic_system[] = {
 	"segoe ui", "sf pro text", ".sf ns", "helvetica neue", "cantarell", "ubuntu", "noto sans", "dejavu sans", NULL};
 
-static bool find_first(const char *const *list, struct font_match *out)
+// Respaldo multi-escritura cuando un glifo falta en la fuente principal (símbolos, CJK, árabe...)
+static const char *const fallback_scripts[] = {
+	"segoe ui symbol",  "dejavu sans",       "noto sans",          "noto sans symbols",  "noto sans symbols 2",
+	"yu gothic",        "meiryo",            "microsoft yahei",    "malgun gothic",      "hiragino sans",
+	"pingfang sc",      "noto sans cjk jp",  "noto sans cjk sc",   "wenquanyi zen hei",  "noto sans arabic",
+	"arial unicode ms", "apple symbols",     "freesans",           NULL};
+
+static bool find_first(const char *const *list, int weight, bool italic, struct font_match *out)
 {
 	for (; *list; list++)
-		if (fonts_find(*list, out))
+		if (fonts_find_styled(*list, weight, italic, out))
 			return true;
 	return false;
 }
@@ -677,10 +1198,22 @@ static const char *const *generic_list(const char *name_lc)
 	return NULL;
 }
 
-bool fonts_resolve_list(const char *css_list, struct font_match *out)
+static size_t append_unique(struct font_match *out, size_t count, size_t max_out, const struct font_match *m)
 {
+	if (count >= max_out)
+		return count;
+	for (size_t i = 0; i < count; i++)
+		if (out[i].ttc_index == m->ttc_index && strcmp(out[i].path, m->path) == 0)
+			return count;
+	out[count] = *m;
+	return count + 1;
+}
+
+size_t fonts_resolve_chain(const char *css_list, int weight, bool italic, struct font_match *out, size_t max_out)
+{
+	size_t count = 0;
 	const char *p = css_list ? css_list : "";
-	while (*p) {
+	while (*p && count < max_out) {
 		const char *end = strchr(p, ',');
 		size_t len = end ? (size_t)(end - p) : strlen(p);
 
@@ -692,34 +1225,49 @@ bool fonts_resolve_list(const char *css_list, struct font_match *out)
 				memmove(name, name + 1, n - 2);
 				name[n - 2] = 0;
 			}
+			struct font_match m;
 			const char *const *generic = generic_list(name);
-			bool ok = generic ? find_first(generic, out) : fonts_find(name, out);
+			if (generic ? find_first(generic, weight, italic, &m) : fonts_find_styled(name, weight, italic, &m))
+				count = append_unique(out, count, max_out, &m);
 			free(name);
-			if (ok)
-				return true;
 		}
 		if (!end)
 			break;
 		p = end + 1;
 	}
-	// Nada de la lista existe: la sans-serif del sistema, o lo que haya
-	if (find_first(generic_sans, out))
-		return true;
-	if (idx.count) {
-		out->path = idx.items[0].path;
-		out->ttc_index = idx.items[0].ttc_index;
-		return true;
+
+	// Sans-serif del sistema como respaldo principal
+	struct font_match m;
+	if (find_first(generic_sans, weight, italic, &m))
+		count = append_unique(out, count, max_out, &m);
+
+	// Respaldos multi-escritura para glifos faltantes
+	for (const char *const *fb = fallback_scripts; *fb && count < max_out; fb++) {
+		if (fonts_find_styled(*fb, weight, italic, &m))
+			count = append_unique(out, count, max_out, &m);
 	}
-	return false;
+
+	// Último recurso si no coincidió ninguno conocido
+	if (count == 0 && idx.count > 0 && idx.families[0].count > 0) {
+		const struct font_face *f = &idx.families[0].faces[0];
+		struct font_match any = {f->path, f->ttc_index, f->weight, f->italic, f->variable};
+		count = append_unique(out, count, max_out, &any);
+	}
+	return count;
+}
+
+bool fonts_resolve_list(const char *css_list, struct font_match *out)
+{
+	return fonts_resolve_chain(css_list, 400, false, out, 1) > 0;
 }
 
 /* ------------------------------------------------------------------------- */
 /* Lectura de la fuente                                                      */
 
-uint8_t *fonts_read_sfnt(const struct font_match *m, size_t *size)
+uint8_t *fonts_read_file(const char *path, size_t *size)
 {
 	*size = 0;
-	FILE *f = open_utf8(m->path);
+	FILE *f = open_utf8(path);
 	if (!f)
 		return NULL;
 	if (fseek(f, 0, SEEK_END) != 0) {
@@ -738,9 +1286,20 @@ uint8_t *fonts_read_sfnt(const struct font_match *m, size_t *size)
 		return NULL;
 	}
 	fclose(f);
+	*size = (size_t)len;
+	return data;
+}
 
+uint8_t *fonts_read_sfnt(const struct font_match *m, size_t *size)
+{
+	size_t len = 0;
+	uint8_t *data = fonts_read_file(m->path, &len);
+	if (!data) {
+		*size = 0;
+		return NULL;
+	}
 	if (memcmp(data, "ttcf", 4) != 0) {
-		*size = (size_t)len;
+		*size = len;
 		return data;
 	}
 
@@ -765,21 +1324,25 @@ uint8_t *fonts_read_sfnt(const struct font_match *m, size_t *size)
 			goto bad; // una tabla quedaría pisada
 	}
 	memmove(data, data + off, dir_len);
-	*size = (size_t)len;
+	*size = len;
 	return data;
 
 bad:
 	free(data);
+	*size = 0;
 	return NULL;
 }
 
 void fonts_free(void)
 {
 	for (size_t i = 0; i < idx.count; i++) {
-		free(idx.items[i].family);
-		free(idx.items[i].path);
+		free(idx.families[i].name);
+		for (size_t j = 0; j < idx.families[i].count; j++)
+			free(idx.families[i].faces[j].path);
+		free(idx.families[i].faces);
 	}
-	free(idx.items);
+	free(idx.families);
+	free(idx.buckets);
 	for (size_t i = 0; i < idx.extra_count; i++)
 		free(idx.extra_dirs[i]);
 	free(idx.extra_dirs);
