@@ -148,7 +148,7 @@ static uint32_t be32(const uint8_t *p)
 /* ------------------------------------------------------------------------- */
 /* Índice                                                                    */
 
-struct entry {
+struct font_entry {
 	char *family; // minúsculas
 	char *path;
 	uint32_t ttc_index;
@@ -156,7 +156,7 @@ struct entry {
 };
 
 static struct {
-	struct entry *items;
+	struct font_entry *items;
 	size_t count, cap;
 	char **extra_dirs;
 	size_t extra_count;
@@ -168,7 +168,7 @@ static void index_put(const char *family_lc, const char *path, uint32_t ttc_inde
 	if (!*family_lc)
 		return;
 	for (size_t i = 0; i < idx.count; i++) {
-		struct entry *e = &idx.items[i];
+		struct font_entry *e = &idx.items[i];
 		if (strcmp(e->family, family_lc) != 0)
 			continue;
 		if (score > e->score) {
@@ -184,13 +184,13 @@ static void index_put(const char *family_lc, const char *path, uint32_t ttc_inde
 	}
 	if (idx.count == idx.cap) {
 		size_t cap = idx.cap ? idx.cap * 2 : 256;
-		struct entry *items = realloc(idx.items, cap * sizeof(*items));
+		struct font_entry *items = realloc(idx.items, cap * sizeof(*items));
 		if (!items)
 			return;
 		idx.items = items;
 		idx.cap = cap;
 	}
-	struct entry e = {dup_str(family_lc), dup_str(path), ttc_index, score};
+	struct font_entry e = {dup_str(family_lc), dup_str(path), ttc_index, score};
 	if (!e.family || !e.path) {
 		free(e.family);
 		free(e.path);
