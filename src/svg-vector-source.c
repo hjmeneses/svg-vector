@@ -231,7 +231,9 @@ static void apply_result(struct svg_vector *s, struct svg_result *res)
 	} else {
 		if (s->texture)
 			gs_texture_destroy(s->texture);
-		s->texture = gs_texture_create(res->img.width, res->img.height, GS_RGBA, 1, &data, 0);
+		// Dinámica: al recargar el mismo tamaño se reescribe con gs_texture_set_image, que en
+		// Direct3D 11 no hace nada (ni avisa) si la textura se creó estática
+		s->texture = gs_texture_create(res->img.width, res->img.height, GS_RGBA, 1, &data, GS_DYNAMIC);
 	}
 	obs_leave_graphics();
 }
