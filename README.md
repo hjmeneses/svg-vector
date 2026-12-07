@@ -8,6 +8,20 @@ Fuente para **OBS Studio** que dibuja archivos SVG (o XML pegado) con [ThorVG](h
 
 *[English below](#english)*
 
+![images/demo.svg dibujado por la fuente en OBS: título con degradado y contorno, pesos y cursiva de una fuente instalada, ligaduras y árabe](images/svg-vector.png)
+
+<sub>[`images/demo.svg`](images/demo.svg) en OBS, calidad 2×.</sub>
+
+## Descarga e instalación
+
+Descarga el último [release](https://github.com/hjmeneses/svg-vector/releases/latest) (compilado para OBS 33):
+
+- **Windows:** con OBS cerrado, descomprime `svg-vector-<versión>-windows-x64.zip` en `C:\ProgramData\obs-studio\plugins`.
+- **Ubuntu:** `sudo apt install ./svg-vector-<versión>-x86_64-linux-gnu.deb`.
+- **macOS:** instala `svg-vector-<versión>-macos-universal.pkg`.
+
+En una escena: **+ → SVG vectorial** (en inglés, **SVG (vector)**).
+
 ## Propiedades
 
 | Propiedad | Qué hace |
@@ -84,7 +98,88 @@ Siguiendo las [directrices de recursos de OBS](https://obsproject.com/forum/reso
 
 ## English
 
-An OBS Studio source for SVG files or pasted SVG XML, rendered with [ThorVG](https://github.com/thorvg/thorvg) at the exact size it is shown instead of a texture pyramid, with a 1×/2×/4× quality option for sources you enlarge in the scene. ThorVG (`deps/thorvg`, v1.1.0) and HarfBuzz (`deps/harfbuzz`, 15.2.0) are git submodules built directly from CMake. Clone with `--recursive`. Rasterization runs on a per-source worker queue, never on the video thread; size changes apply instantly (stretching the previous texture until the sharp one is ready), and `.svg` files reload automatically when saved on disk. `<text>` and `<tspan>` are shaped with HarfBuzz (`hb-ot`) directly into vector curves (`tvg::Shape`), supporting bold/italic weights (`OS/2`), variable fonts (`wght`/`ital`/`slnt`), OpenType CFF/CFF2/CID-keyed fonts, kerning/ligatures, per-glyph fallback, text stroke, CSS `#id`/`.class` selectors, and XML entity decoding, backed by a fingerprint-validated disk cache for fast startup.
+A source for **OBS Studio** that draws SVG files (or pasted XML) with [ThorVG](https://github.com/thorvg/thorvg). Instead of keeping a pyramid of textures, it rasterizes the SVG at the exact size it is shown, with a quality option so it stays sharp if you enlarge it in the scene.
+
+![images/demo.svg drawn by the source in OBS: a title with a gradient and stroke, weights and italics from an installed font, ligatures and Arabic](images/svg-vector.png)
+
+<sub>[`images/demo.svg`](images/demo.svg) in OBS, 2× quality.</sub>
+
+> **Status: early (0.1.0).** It builds on all three systems, loads in OBS, rasterizes on a separate thread and draws `<text>` with the installed fonts; the vector outlines for [Light Trace](https://github.com/hjmeneses/light-trace) are still missing. See [To do](#to-do).
+
+### Download and install
+
+Download the latest [release](https://github.com/hjmeneses/svg-vector/releases/latest) (built for OBS 33):
+
+- **Windows:** with OBS closed, unzip `svg-vector-<version>-windows-x64.zip` into `C:\ProgramData\obs-studio\plugins`.
+- **Ubuntu:** `sudo apt install ./svg-vector-<version>-x86_64-linux-gnu.deb`.
+- **macOS:** install `svg-vector-<version>-macos-universal.pkg`.
+
+In a scene: **+ → SVG (vector)** (in Spanish, **SVG vectorial**).
+
+### Properties
+
+| Property | What it does |
+|---|---|
+| Input | `.svg` file or text (the SVG's XML, pasted) |
+| Size | The SVG's own, by width (proportional height), by height (proportional width) or width and height (stretch) |
+| Width / Height | In pixels, depending on the size mode |
+| Quality | 1×, 2× or 4×: rasterizes with more pixels than the shown size |
+
+### How it works
+
+1. `src/svg-raster.c` (plain C, no OBS) loads the SVG with ThorVG's C API, scales it with a per-axis matrix and draws it with the CPU engine into a premultiplied RGBA buffer.
+2. `src/svg-vector-source.c` rasterizes on each source's own task queue (`os_task_queue`), never on the video thread. Each request carries a number; if several arrive in a row (animating the width with Move), the old ones are skipped without doing any work.
+3. In `video_tick` it takes the latest finished result and uploads it to a `GS_RGBA` texture, which it draws just like OBS's image source: premultiplied alpha and sRGB.
+4. When only the size changes, the source takes the new size immediately by stretching the previous texture, and gets sharp when the rasterization finishes. If the SVG changes, the previous one is not shown.
+5. It only rasterizes again if the input, the mode, the size that applies or the quality changed. If the input is a `.svg` file, it reloads automatically when you save it on disk, without flickering.
+
+With a heavy SVG (1500 curves with gradients, 100–400 ms per rasterization) and a width animation at 30 fps, the integration harness measures 0 dropped frames; rasterizing on the video thread dropped 65 of 156.
+
+#### Text
+
+Text (`<text>` and `<tspan>`) is processed with [HarfBuzz](https://harfbuzz.github.io/) (`hb-ot`: OpenType shaping with kerning, ligatures, complex/RTL scripts, variable fonts `wght`/`ital`/`slnt`, CFF/CFF2/CID-keyed and direct extraction of vector outlines into `tvg::Shape`). Since it goes through as vector curves, `<text>` also inherits `stroke`, gradients, masks and lossless scaling.
+
+The first time an SVG has text, `src/font-index.c` walks the system and user font folders (including the host's if OBS runs in Flatpak) and reads the `name`, `OS/2`, `head` and `fvar` tables of every `.ttf`, `.otf` and `.ttc`, in portable C, without fontconfig, CoreText or the Windows registry. The index is saved in a binary cache on disk validated by the fonts' date and size, so on later starts it loads in a few milliseconds and is rebuilt only if you install or remove fonts. For each text it resolves the `font-family` list by picking the closest weight (`font-weight`) and style (`font-style`), with per-glyph fallback for characters missing from the main font and synthetic italics if the family has no oblique face.
+
+It works with `font-family`, `font-size`, `font-weight` and `font-style` as attributes, in `style=""`, in CSS rules in `<style>` (by tag, `.class` and `#id`) and inherited from a `<g>`, and with XML entities in the text (`&amp;`, `&#x26;`…). That and the link to the shaper are added by `patches/thorvg-svg-text.patch`, which CMake applies to a copy of the SVG loader in the build folder (the submodule stays untouched).
+
+Limitations:
+- Only `.ttf`, `.otf` and `.ttc`; no Type 1 (`.pfb`) or `.woff`.
+- Complex bidirectional (BiDi) mixing within a single paragraph uses the direction of each run's script (no full UAX #9 algorithm yet).
+
+#### ThorVG and HarfBuzz
+
+ThorVG (`deps/thorvg`, pinned at v1.1.0) and HarfBuzz (`deps/harfbuzz`, pinned at 15.2.0) are submodules and are built from CMake with `cmake/thorvg.cmake` and `cmake/harfbuzz.cmake`: ThorVG's CPU engine and SVG loader + the amalgamated `src/harfbuzz.cc` unit with `hb-ot`. No meson needed; git is, to apply the patch.
+
+### Build
+
+```sh
+git clone --recursive https://github.com/hjmeneses/svg-vector
+# or, if you already cloned it: git submodule update --init --recursive
+```
+
+Like the official [OBS plugin template](https://github.com/obsproject/obs-plugintemplate): `cmake --preset windows-x64` and `cmake --build build_x64 --config RelWithDebInfo`.
+
+#### Tests
+
+The rasterization tests do not need OBS:
+
+```sh
+cmake -S tests -B build_tests && cmake --build build_tests && ctest --test-dir build_tests
+```
+
+`tests/obs_harness.c` is an integration test with real libobs (it loads the plugin, creates the source, draws it to a texture and checks the pixels). On Linux it runs headless:
+
+```sh
+gcc -std=gnu17 -o obs_harness tests/obs_harness.c -I/usr/include/obs -lobs -lX11
+xvfb-run -a ./obs_harness "$PWD/build_x86_64/svg-vector.so" "$PWD/data" /tmp [heavy.svg]
+```
+
+### To do
+
+- Propose the changes in `patches/thorvg-svg-text.patch` upstream.
+- Expose the vector outlines (`proc_handler` `get_vector_contours`) for Light Trace.
+- Lottie: same engine, another loader (`src/loaders/lottie`).
 
 ### Development Transparency & AI Disclosure
 

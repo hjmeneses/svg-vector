@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b1035"/>
+      <stop offset="1" stop-color="#0b2a3c"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffcf4a"/>
+      <stop offset="0.5" stop-color="#ff5f8a"/>
+      <stop offset="1" stop-color="#7a6cff"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0.35" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.35" stop-color="#7fe3ff"/>
+      <stop offset="1" stop-color="#1c4f9c"/>
+    </radialGradient>
+    <style>
+      .label { font-family: 'Segoe UI', Arial, sans-serif; font-size: 26px; fill: #b9c4d8; }
+        .weights { font-family: 'Segoe UI', Arial, sans-serif; font-size: 44px; fill: #ffffff; }
+      #rtl { font-family: 'Segoe UI', Arial, sans-serif; font-size: 52px; fill: #7fe3ff; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <circle cx="1110" cy="330" r="95" fill="url(#orb)"/>
+  <path d="M0 560 C 260 470, 470 640, 760 540 S 1160 470, 1280 520 L1280 640 L0 640 Z" fill="#ff5f8a" opacity="0.35"/>
+  <path d="M0 590 C 300 520, 520 660, 820 580 S 1180 540, 1280 570 L1280 640 L0 640 Z" fill="#7a6cff" opacity="0.45"/>
+
+  <text x="70" y="190" font-family="Arial Black, Arial" font-size="140" fill="url(#title)" stroke="#ffffff" stroke-width="3">SVG Vector</text>
+  <text class="label" x="74" y="245">ThorVG + HarfBuzz · &lt;text&gt; with gradients, stroke and installed fonts</text>
+
+  <text class="weights" x="70" y="345">
+    <tspan font-weight="300">Light</tspan>
+    <tspan font-weight="400" dx="26">Regular</tspan>
+    <tspan font-weight="700" dx="26">Bold</tspan>
+    <tspan font-weight="900" dx="26">Black</tspan>
+    <tspan font-style="italic" dx="26">Italic</tspan>
+  </text>
+
+  <text x="70" y="435" font-family="Georgia, serif" font-size="56" fill="#ffcf4a" font-style="italic">office · flight · AVATAR · Wave</text>
+  <text id="rtl" x="1210" y="520" text-anchor="end">مرحبا</text>
+</svg>
