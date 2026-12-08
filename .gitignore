@@ -30,3 +30,5 @@
 !.gitmodules
 !/patches
 !.gitattributes
+!/TESTING.md
+!/.gates.json
