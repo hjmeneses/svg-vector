@@ -1,0 +1,16 @@
+{
+  "display_name": "SVG Vector",
+  "id": "com.github.hjmeneses.svg-vector",
+  "version": "@PLUGIN_VERSION@",
+  "authors": ["hjmeneses"],
+  "name": "svg-vector",
+  "description": "Native OBS Studio source for SVG files and XML text, powered by ThorVG + HarfBuzz",
+  "os_arch": "windows-x64, macos, ubuntu-x86_64",
+  "urls": {
+    "repository": "https://github.com/hjmeneses/svg-vector",
+    "website": "https://github.com/hjmeneses/svg-vector",
+    "support": "https://github.com/hjmeneses/svg-vector/issues"
+  },
+  "has_banner": false,
+  "has_icon": false
+}
